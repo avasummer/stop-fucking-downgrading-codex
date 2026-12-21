@@ -20,3 +20,12 @@ Automatic probes default to every 900 seconds and can be changed with `--interva
 Completed probes are appended to `~/.codex/codex-fingerprint/probes.jsonl`.
 
 When the current thread is not visible near the top of the session list, pass it explicitly with `--thread THREAD_ID`.
+
+## Build
+
+The repository vendors the small `lmfpd` Rust SDK manifest as `vendor/lmfpd-patched`. Its fingerprint implementation is unchanged. The patch selects macOS native TLS for its HTTP data loader, which avoids the `aws-lc-sys` build dependency on this macOS arm64 toolchain.
+
+```bash
+cargo build
+cargo test
+```
