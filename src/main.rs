@@ -339,6 +339,10 @@ struct App {
     auto_probe: bool,
     next_probe: Option<Instant>,
     auto_cursor: usize,
+    active_probe_parent_id: Option<String>,
+    monitor_retry_thread_id: Option<String>,
+    monitor_attempt: usize,
+    monitor_retry_due: Option<Instant>,
     config_open: bool,
     config_cursor: usize,
     quit_prompt: bool,
@@ -356,6 +360,7 @@ impl App {
             config.auto_interval_secs = interval_secs.max(1);
         }
         let interval = Duration::from_secs(config.auto_interval_secs.max(1));
+        let has_monitoring = !config.monitored_thread_ids.is_empty();
         let history_path = expand_home("~/.codex/codex-fingerprint/probes.jsonl".into());
         Self {
             socket: expand_home(args.socket),
@@ -387,9 +392,13 @@ impl App {
             progress_started: None,
             spinner: 0,
             probe_plan: ProbePlan::partial(config.partial_samples),
-            auto_probe: config.resident,
-            next_probe: config.resident.then(Instant::now),
+            auto_probe: has_monitoring,
+            next_probe: has_monitoring.then(Instant::now),
             auto_cursor: 0,
+            active_probe_parent_id: None,
+            monitor_retry_thread_id: None,
+            monitor_attempt: 0,
+            monitor_retry_due: None,
             config_open: false,
             config_cursor: 0,
             quit_prompt: false,
@@ -423,6 +432,7 @@ impl App {
         if self.busy {
             return;
         }
+        self.active_probe_parent_id = Some(parent.id.clone());
         self.probe_plan = plan;
         self.busy = true;
         self.stage = ProbeStage::Preparing;
@@ -443,31 +453,53 @@ impl App {
     }
 
     fn maybe_start_auto_probe(&mut self) {
-        if !self.busy
-            && !self.config.monitored_thread_ids.is_empty()
-            && self
-                .next_probe
+        if self.busy || self.config.monitored_thread_ids.is_empty() {
+            return;
+        }
+        if let Some(retry_id) = self.monitor_retry_thread_id.clone() {
+            if self
+                .monitor_retry_due
                 .is_some_and(|deadline| Instant::now() >= deadline)
-        {
-            let ids = &self.config.monitored_thread_ids;
-            let thread_id = ids[self.auto_cursor % ids.len()].clone();
-            self.auto_cursor = self.auto_cursor.wrapping_add(1);
-            if let Some(thread) = self
-                .threads
-                .iter()
-                .find(|thread| thread.id == thread_id)
-                .cloned()
             {
-                self.parent = Some(thread);
-                self.next_probe = Some(Instant::now() + self.interval);
-                self.start_probe(ProbePlan::auto(self.config.auto_samples));
-            } else {
-                self.next_probe = Some(Instant::now() + self.interval);
-                self.status = format!(
-                    "Monitoring session {} is not in the current session list",
-                    short_id(&thread_id)
-                );
+                if let Some(thread) = self
+                    .threads
+                    .iter()
+                    .find(|thread| thread.id == retry_id)
+                    .cloned()
+                {
+                    self.parent = Some(thread);
+                    self.monitor_retry_due = None;
+                    self.start_probe(ProbePlan::auto(self.config.auto_samples));
+                }
+                return;
             }
+        }
+        if !self
+            .next_probe
+            .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            return;
+        }
+        let ids = &self.config.monitored_thread_ids;
+        let thread_id = ids[self.auto_cursor % ids.len()].clone();
+        self.auto_cursor = self.auto_cursor.wrapping_add(1);
+        if let Some(thread) = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == thread_id)
+            .cloned()
+        {
+            self.parent = Some(thread);
+            self.next_probe = None;
+            self.monitor_retry_thread_id = None;
+            self.monitor_attempt = 1;
+            self.start_probe(ProbePlan::auto(self.config.auto_samples));
+        } else {
+            self.next_probe = Some(Instant::now() + self.interval);
+            self.status = format!(
+                "Monitoring session {} is not in the current session list",
+                short_id(&thread_id)
+            );
         }
     }
 
@@ -698,10 +730,58 @@ impl App {
                             {
                                 self.handle_auto_mismatch();
                             }
+                            if self
+                                .config
+                                .monitored_thread_ids
+                                .contains(&record.parent_thread_id)
+                            {
+                                self.monitor_retry_thread_id = None;
+                                self.monitor_retry_due = None;
+                                self.monitor_attempt = 0;
+                                self.next_probe = Some(Instant::now() + self.interval);
+                            }
+                            self.active_probe_parent_id = None;
                         }
                         Err(error) => {
                             self.stage = ProbeStage::Failed;
-                            self.status = error;
+                            let parent_id = self.active_probe_parent_id.take();
+                            if let Some(parent_id) =
+                                parent_id.filter(|id| self.config.monitored_thread_ids.contains(id))
+                            {
+                                if self.monitor_attempt < 3 {
+                                    self.monitor_attempt += 1;
+                                    self.monitor_retry_thread_id = Some(parent_id.clone());
+                                    self.monitor_retry_due =
+                                        Some(Instant::now() + Duration::from_secs(1));
+                                    self.status = format!(
+                                        "Monitoring sample failed · retry {}/3 · {}",
+                                        self.monitor_attempt,
+                                        short_id(&parent_id)
+                                    );
+                                } else {
+                                    let record =
+                                        failed_probe_record(&parent_id, self.probe_plan.label);
+                                    let _ = persist_probe(&self.history_path, &record);
+                                    self.probe_history.insert(parent_id.clone(), record.clone());
+                                    self.last_probe = Some(record.clone());
+                                    self.recent_probe = Some(record);
+                                    self.monitor_retry_thread_id = None;
+                                    self.monitor_retry_due = None;
+                                    self.monitor_attempt = 0;
+                                    self.next_probe = Some(Instant::now() + self.interval);
+                                    self.status = format!(
+                                        "MONITORING FAILED after 3 attempts · {}",
+                                        short_id(&parent_id)
+                                    );
+                                    notify_mismatch(&format!(
+                                        "Monitoring failed after 3 attempts for {}: {}",
+                                        short_id(&parent_id),
+                                        error
+                                    ));
+                                }
+                            } else {
+                                self.status = error;
+                            }
                         }
                     }
                 }
@@ -751,7 +831,9 @@ impl App {
                 self.status = format!("MONITORING MISMATCH · notified · {detail}");
             }
             MismatchAction::ForkContinueTodo => {
-                notify_mismatch(&format!("AUTO MISMATCH · fork continue TODO · {detail}"));
+                notify_mismatch(&format!(
+                    "MONITORING MISMATCH · fork continue TODO · {detail}"
+                ));
                 self.status = format!("MONITORING MISMATCH · fork continue TODO · {detail}");
             }
         }
@@ -965,9 +1047,20 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 .as_deref()
                 .or_else(|| (!thread.preview.is_empty()).then_some(thread.preview.as_str()))
                 .unwrap_or("untitled");
+            let parent_marker = if app
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.id == thread.id)
+            {
+                "▸"
+            } else {
+                " "
+            };
             let (lamp, lamp_style, result_text) = thread_status(app, thread);
             ListItem::new(vec![
                 Line::from(vec![
+                    Span::styled(parent_marker, Style::default().fg(Color::White)),
+                    Span::raw(" "),
                     Span::styled(lamp, lamp_style),
                     Span::raw(" "),
                     Span::styled(
@@ -1038,6 +1131,15 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             } else {
                 "root"
             };
+            let parent_marker = if app
+                .parent
+                .as_ref()
+                .is_some_and(|parent| parent.id == thread.id)
+            {
+                "▸"
+            } else {
+                " "
+            };
             let (lamp, lamp_style, _) = thread_status(app, thread);
             let probe = app.probe_history.get(&thread.id);
             let expected_model = thread.model.as_deref().unwrap_or("unknown");
@@ -1064,6 +1166,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 .unwrap_or_else(|| "never".into());
             ListItem::new(vec![
                 Line::from(vec![
+                    Span::styled(parent_marker, Style::default().fg(Color::White)),
+                    Span::raw(" "),
                     Span::styled(lamp, lamp_style),
                     Span::raw(" "),
                     Span::styled(tree_prefix, Style::default().fg(Color::DarkGray)),
@@ -1114,8 +1218,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 )
                 .title(format!(" Sessions · {} ", rows.len())),
         )
-        .highlight_style(Style::default().bg(Color::Rgb(25, 55, 95)).fg(Color::White))
-        .highlight_symbol("▸ ");
+        .highlight_style(Style::default().bg(Color::Rgb(25, 55, 95)).fg(Color::White));
     frame.render_stateful_widget(list, left[1], &mut state);
 
     let right = Layout::default()
@@ -1229,7 +1332,7 @@ fn handle_config_key(app: &mut App, key: KeyCode) -> bool {
             app.config_cursor = app.config_cursor.saturating_sub(1);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            app.config_cursor = (app.config_cursor + 1).min(3);
+            app.config_cursor = (app.config_cursor + 1).min(4);
         }
         KeyCode::Left => adjust_config_value(app, -1),
         KeyCode::Right | KeyCode::Enter => adjust_config_value(app, 1),
@@ -1240,6 +1343,11 @@ fn handle_config_key(app: &mut App, key: KeyCode) -> bool {
 }
 
 fn adjust_config_value(app: &mut App, direction: i64) {
+    if app.config_cursor == 4 {
+        app.status = "Test notification scheduled in 5 seconds".into();
+        schedule_notify_test();
+        return;
+    }
     match app.config_cursor {
         0 => {
             app.config.partial_samples = if direction < 0 {
@@ -1343,6 +1451,15 @@ fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(app.config.mismatch_action.label()),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                "Test notify",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from("Press Enter to notify after 5 seconds"),
         ]),
     ];
     let mut state = ListState::default();
@@ -1726,6 +1843,39 @@ fn notify_mismatch(message: &str) {
             ),
         ])
         .spawn();
+}
+
+fn failed_probe_record(parent_thread_id: &str, probe_mode: &str) -> ProbeRecord {
+    let completed_at = current_timestamp_ms();
+    ProbeRecord {
+        parent_thread_id: parent_thread_id.into(),
+        fork_thread_id: String::new(),
+        probe_turn_id: String::new(),
+        challenge_id: String::new(),
+        expected_count: 0,
+        fork_mode: "prediction".into(),
+        request_equivalence: "not_completed".into(),
+        duration_ms: 0,
+        canary: String::new(),
+        output: String::new(),
+        probe_mode: probe_mode.into(),
+        sample_count: 0,
+        fork_thread_ids: Vec::new(),
+        probe_turn_ids: Vec::new(),
+        canaries: Vec::new(),
+        outputs: Vec::new(),
+        analysis: None,
+        status: "failed".into(),
+        timestamp_ms: completed_at,
+        timestamp_text: timestamp_text(completed_at),
+    }
+}
+
+fn schedule_notify_test() {
+    thread::spawn(|| {
+        thread::sleep(Duration::from_secs(5));
+        notify_mismatch("Test notification from Codex Fingerprint TUI");
+    });
 }
 
 fn thread_parent_id(thread: &ThreadInfo) -> Option<&str> {
