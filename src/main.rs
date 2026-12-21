@@ -684,7 +684,10 @@ impl SnapshotServer {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        let root = std::env::temp_dir().join(format!("codex-fingerprint-snapshot-{stamp}"));
+        // macOS limits AF_UNIX socket paths to a short fixed length. The
+        // default temp directory under /var/folders/... can consume most of
+        // that budget before the socket name is appended.
+        let root = PathBuf::from(format!("/tmp/cfp-{stamp}"));
         let relative = source_rollout
             .strip_prefix(codex_home.join("sessions"))
             .context("rollout is outside Codex sessions")?;
