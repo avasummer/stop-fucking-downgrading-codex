@@ -21,7 +21,7 @@ use crate::{
         ProbeStage, SessionRow, ThreadInfo, UiEvent,
     },
     probe::run_probe,
-    rpc::load_threads,
+    rpc::{load_threads, resume_in_new_session},
     sessions::{build_session_rows, load_preview},
     storage::{
         current_timestamp_ms, expand_home, failed_probe_record, history_path, load_config,
@@ -565,6 +565,36 @@ impl App {
                         }
                     }
                 }
+                UiEvent::Resume {
+                    parent_thread_id,
+                    result,
+                } => match result {
+                    Ok(resumed) => {
+                        self.status = format!(
+                            "MISMATCH RESUMED · new session {} · turn {}",
+                            short_id(&resumed.new_thread_id),
+                            short_id(&resumed.turn_id)
+                        );
+                        notify_mismatch(&format!(
+                            "Mismatch resumed in new session {} from {}",
+                            short_id(&resumed.new_thread_id),
+                            short_id(&parent_thread_id)
+                        ));
+                        self.start_reload();
+                    }
+                    Err(error) => {
+                        self.status = format!(
+                            "MISMATCH RESUME FAILED · {} · {}",
+                            short_id(&parent_thread_id),
+                            error
+                        );
+                        notify_mismatch(&format!(
+                            "Mismatch resume failed for {}: {}",
+                            short_id(&parent_thread_id),
+                            error
+                        ));
+                    }
+                },
             }
         }
     }
@@ -610,11 +640,28 @@ impl App {
                 notify_mismatch(&format!("Fingerprint mismatch detected: {detail}"));
                 self.status = format!("MONITORING MISMATCH · notified · {detail}");
             }
-            MismatchAction::ForkContinueTodo => {
+            MismatchAction::ResumeSession => {
                 notify_mismatch(&format!(
-                    "MONITORING MISMATCH · fork continue TODO · {detail}"
+                    "MONITORING MISMATCH · opening new session resume · {detail}"
                 ));
-                self.status = format!("MONITORING MISMATCH · fork continue TODO · {detail}");
+                self.status = format!("MONITORING MISMATCH · opening new session · {detail}");
+                let parent_model = self
+                    .threads
+                    .iter()
+                    .find(|thread| thread.id == record.parent_thread_id)
+                    .and_then(|thread| thread.model.clone());
+                let socket = self.socket.clone();
+                let parent_thread_id = record.parent_thread_id.clone();
+                let tx = self.tx.clone();
+                thread::spawn(move || {
+                    let result =
+                        resume_in_new_session(&socket, &parent_thread_id, parent_model.as_deref())
+                            .map_err(|error| format!("{error:#}"));
+                    let _ = tx.send(UiEvent::Resume {
+                        parent_thread_id,
+                        result,
+                    });
+                });
             }
         }
     }

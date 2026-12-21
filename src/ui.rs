@@ -554,7 +554,7 @@ pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
             app.config.monitored_thread_ids.len()
         )),
         Line::from(Span::styled(
-            "fork + continue + abort original remains TODO",
+            "mismatch resume opens a new session and uses the source session ID",
             Style::default().fg(Color::Yellow),
         )),
         Line::from("s save · c/Esc close · q exit prompt"),

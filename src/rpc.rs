@@ -8,7 +8,7 @@ use std::{
 };
 use tungstenite::{Message, WebSocket, protocol::Role};
 
-use crate::model::{PRODUCT_SLUG, ThreadInfo, ThreadListResponse};
+use crate::model::{PRODUCT_SLUG, SessionResumeResult, ThreadInfo, ThreadListResponse};
 
 pub(crate) fn ws_connect(socket: &PathBuf) -> Result<WebSocket<UnixStream>> {
     let stream =
@@ -136,4 +136,62 @@ pub(crate) fn load_threads(socket_path: &PathBuf, limit: usize) -> Result<Vec<Th
     )?;
     let response: ThreadListResponse = serde_json::from_value(result)?;
     Ok(response.data)
+}
+
+pub(crate) fn resume_in_new_session(
+    socket_path: &PathBuf,
+    parent_thread_id: &str,
+    model: Option<&str>,
+) -> Result<SessionResumeResult> {
+    let mut socket = ws_connect(socket_path)?;
+    initialize(&mut socket)?;
+
+    let mut start_params = json!({});
+    if let Some(model) = model.filter(|model| !model.trim().is_empty()) {
+        start_params["model"] = json!(model);
+    }
+    let started = rpc(&mut socket, 2, "thread/start", start_params)?;
+    let new_thread_id = started
+        .pointer("/thread/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("thread/start response has no thread id"))?
+        .to_owned();
+
+    let prompt = session_resume_prompt(parent_thread_id);
+    let turn = rpc(
+        &mut socket,
+        3,
+        "turn/start",
+        json!({
+            "threadId": new_thread_id,
+            "input": [{"type": "text", "text": prompt}]
+        }),
+    )?;
+    let turn_id = turn
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("turn/start response has no turn id"))?
+        .to_owned();
+
+    Ok(SessionResumeResult {
+        new_thread_id,
+        turn_id,
+    })
+}
+
+fn session_resume_prompt(parent_thread_id: &str) -> String {
+    format!("[{parent_thread_id}]\n根据这个会话继续，包括subagent")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::session_resume_prompt;
+
+    #[test]
+    fn session_resume_prompt_keeps_the_source_id_and_instruction() {
+        assert_eq!(
+            session_resume_prompt("01a2985e-example"),
+            "[01a2985e-example]\n根据这个会话继续，包括subagent"
+        );
+    }
 }

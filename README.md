@@ -23,6 +23,8 @@ Model fingerprint scoring uses the open-source lmfpd Rust SDK and its published 
 - r reloads sessions
 - q asks whether to keep a resident background monitor or close
 
+When mismatch action is set to resume, SFDC calls `thread/start` and then `turn/start` in a separate new session. It does not call Codex `thread/fork`. The new session receives the source session ID followed by `根据这个会话继续，包括subagent`.
+
 Each session in Monitoring is probed automatically 900 seconds after its last successful sample by default. The interval can be changed with `--interval-secs` or from Config.
 Completed probes are appended to `~/.codex/stop-fucking-downgrading-codex/probes.jsonl`. Configuration is stored in `~/.codex/stop-fucking-downgrading-codex/config.json`. Existing data under `~/.codex/codex-fingerprint/` is migrated on first startup. The TUI shows the latest session messages, probe ranking, confidence when available, sample count, number count, latest absolute and relative probe time, and live probe progress.
 

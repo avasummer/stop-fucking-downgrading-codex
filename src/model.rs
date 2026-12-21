@@ -119,22 +119,22 @@ pub(crate) enum MismatchAction {
     #[serde(rename = "notify")]
     #[default]
     Notify,
-    #[serde(rename = "fork_continue_todo")]
-    ForkContinueTodo,
+    #[serde(rename = "resume_session", alias = "fork_continue_todo")]
+    ResumeSession,
 }
 
 impl MismatchAction {
     pub(crate) fn label(self) -> &'static str {
         match self {
             Self::Notify => "notify",
-            Self::ForkContinueTodo => "fork + continue + abort original (TODO)",
+            Self::ResumeSession => "new session + resume by session ID",
         }
     }
 
     pub(crate) fn next(self) -> Self {
         match self {
-            Self::Notify => Self::ForkContinueTodo,
-            Self::ForkContinueTodo => Self::Notify,
+            Self::Notify => Self::ResumeSession,
+            Self::ResumeSession => Self::Notify,
         }
     }
 }
@@ -235,6 +235,12 @@ pub(crate) struct PreviewData {
     pub(crate) recent_probe: Option<ProbeRecord>,
 }
 
+#[derive(Debug, Clone)]
+pub(crate) struct SessionResumeResult {
+    pub(crate) new_thread_id: String,
+    pub(crate) turn_id: String,
+}
+
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct SessionRow {
     pub(crate) thread_index: usize,
@@ -260,4 +266,20 @@ pub(crate) enum UiEvent {
         parent_thread_id: String,
         result: Result<ProbeRecord, String>,
     },
+    Resume {
+        parent_thread_id: String,
+        result: Result<SessionResumeResult, String>,
+    },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppConfig, MismatchAction};
+
+    #[test]
+    fn old_mismatch_action_config_is_still_accepted() {
+        let config: AppConfig =
+            serde_json::from_str(r#"{"mismatch_action":"fork_continue_todo"}"#).unwrap();
+        assert_eq!(config.mismatch_action, MismatchAction::ResumeSession);
+    }
 }
