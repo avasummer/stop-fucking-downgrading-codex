@@ -138,7 +138,7 @@ fn run_audio_probe(
         "",
         "sending native audio and asking what was heard",
     );
-    let turn = rpc(
+    let turn = match rpc(
         &mut socket,
         4,
         "turn/start",
@@ -149,18 +149,48 @@ fn run_audio_probe(
                 {"type": "localAudio", "path": audio_path}
             ]
         }),
-    )?;
+    ) {
+        Ok(turn) => turn,
+        Err(error) if is_audio_unsupported_error(&error.to_string()) => {
+            let output = format!("audio input unsupported: {error:#}");
+            send_progress(
+                tx,
+                parent_thread_id,
+                ProbeStage::Verifying,
+                1,
+                1,
+                0,
+                output.len(),
+                &output,
+                "native audio result: unsupported",
+            );
+            return Ok(audio_probe_record(
+                parent,
+                started,
+                fork_thread_id,
+                String::new(),
+                output,
+                "unsupported",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
     let turn_id = turn
         .pointer("/turn/id")
         .and_then(Value::as_str)
         .ok_or_else(|| anyhow!("audio probe turn response has no turn id"))?
         .to_owned();
-    let output = collect_turn_output(&mut socket, tx, parent_thread_id, 1, 1)?;
-    if output.is_empty() {
-        return Err(anyhow!("audio probe completed without an agent message"));
-    }
-    let verdict = classify_audio_response(&output);
-    let completed_at = current_timestamp_ms();
+    let (output, verdict) = match collect_turn_output(&mut socket, tx, parent_thread_id, 1, 1) {
+        Ok(output) if !output.is_empty() => {
+            let verdict = classify_audio_response(&output);
+            (output, verdict)
+        }
+        Ok(_) => return Err(anyhow!("audio probe completed without an agent message")),
+        Err(error) if is_audio_unsupported_error(&error.to_string()) => {
+            (format!("audio input unsupported: {error:#}"), "unsupported")
+        }
+        Err(error) => return Err(error),
+    };
     send_progress(
         tx,
         parent_thread_id,
@@ -172,7 +202,26 @@ fn run_audio_probe(
         output.lines().last().unwrap_or(""),
         &format!("native audio result: {verdict}"),
     );
-    Ok(ProbeRecord {
+    Ok(audio_probe_record(
+        parent,
+        started,
+        fork_thread_id,
+        turn_id,
+        output,
+        verdict,
+    ))
+}
+
+fn audio_probe_record(
+    parent: &ThreadInfo,
+    started: Instant,
+    fork_thread_id: String,
+    turn_id: String,
+    output: String,
+    verdict: &str,
+) -> ProbeRecord {
+    let completed_at = current_timestamp_ms();
+    ProbeRecord {
         parent_thread_id: parent.id.clone(),
         fork_thread_id: fork_thread_id.clone(),
         probe_turn_id: turn_id.clone(),
@@ -181,13 +230,13 @@ fn run_audio_probe(
         fork_mode: "prediction".into(),
         request_equivalence: "verified_by_prediction_mode+native_audio".into(),
         duration_ms: started.elapsed().as_millis(),
-        canary: prompt.into(),
+        canary: audio_probe_prompt().into(),
         output: output.clone(),
         probe_mode: "astra63-audio".into(),
         sample_count: 1,
         fork_thread_ids: vec![fork_thread_id],
         probe_turn_ids: vec![turn_id],
-        canaries: vec![prompt.into()],
+        canaries: vec![audio_probe_prompt().into()],
         outputs: vec![output],
         analysis: None,
         status: "completed".into(),
@@ -195,7 +244,7 @@ fn run_audio_probe(
         timestamp_text: timestamp_text(completed_at),
         fingerprint_kind: "astra63_audio".into(),
         audio_verdict: verdict.into(),
-    })
+    }
 }
 
 fn classify_audio_response(text: &str) -> &'static str {
@@ -242,6 +291,19 @@ fn classify_audio_response(text: &str) -> &'static str {
     } else {
         "inconclusive"
     }
+}
+
+fn is_audio_unsupported_error(text: &str) -> bool {
+    let normalized = text.to_ascii_lowercase();
+    [
+        "audio input is not supported",
+        "audio is not supported",
+        "unsupported audio",
+        "不支持音频",
+        "无法处理音频",
+    ]
+    .iter()
+    .any(|pattern| normalized.contains(pattern))
 }
 
 fn audio_probe_prompt() -> &'static str {
@@ -491,6 +553,9 @@ pub(crate) fn collect_turn_output(
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if let Some(error) = protocol_event_error(&value, method) {
+            return Err(anyhow!("turn failed: {error}"));
+        }
         if is_compaction_event(&value) {
             send_progress(
                 tx,
@@ -556,6 +621,63 @@ pub(crate) fn collect_turn_output(
     Ok(output)
 }
 
+fn protocol_event_error(value: &Value, method: &str) -> Option<String> {
+    let params = value.get("params");
+    let turn_status = params
+        .and_then(|params| params.pointer("/turn/status"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let item_type = params
+        .and_then(|params| params.pointer("/item/type"))
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let failed_method = method.eq_ignore_ascii_case("error")
+        || method.to_ascii_lowercase().contains("failed")
+        || method.to_ascii_lowercase().contains("error")
+        || matches!(item_type.as_str(), "error" | "turnerror" | "turn_error")
+        || (method == "turn/completed"
+            && matches!(turn_status.as_str(), "failed" | "error" | "cancelled"));
+    if !failed_method {
+        return None;
+    }
+    for pointer in [
+        "/params/error/message",
+        "/params/turn/error/message",
+        "/params/item/error/message",
+        "/params/item/message",
+        "/params/error",
+        "/params/turn/error",
+        "/error/message",
+        "/error",
+    ] {
+        if let Some(value) = value.pointer(pointer)
+            && let Some(text) = error_value_text(value)
+        {
+            return Some(text);
+        }
+    }
+    Some(format!("{method} reported failure"))
+}
+
+fn error_value_text(value: &Value) -> Option<String> {
+    if let Some(text) = value.as_str().filter(|text| !text.is_empty()) {
+        return Some(text.to_owned());
+    }
+    if let Some(message) = value.get("message")
+        && let Some(text) = error_value_text(message)
+    {
+        return Some(text);
+    }
+    if let Some(error) = value.get("error")
+        && let Some(text) = error_value_text(error)
+    {
+        return Some(text);
+    }
+    (!value.is_null()).then(|| value.to_string())
+}
+
 pub(crate) fn count_numbers(text: &str) -> usize {
     let mut count = 0;
     let mut in_number = false;
@@ -574,7 +696,10 @@ pub(crate) fn count_numbers(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{audio_probe_prompt, classify_audio_response, is_astra63_model};
+    use super::{
+        audio_probe_prompt, classify_audio_response, is_astra63_model, is_audio_unsupported_error,
+        protocol_event_error,
+    };
 
     #[test]
     fn astra_model_uses_audio_probe() {
@@ -601,6 +726,30 @@ mod tests {
     #[test]
     fn unrelated_answer_is_inconclusive() {
         assert_eq!(classify_audio_response("我不确定。"), "inconclusive");
+    }
+
+    #[test]
+    fn upstream_audio_rejection_is_detected() {
+        assert!(is_audio_unsupported_error(
+            "CC Switch local proxy failed: Audio input is not supported by this model"
+        ));
+    }
+
+    #[test]
+    fn failed_turn_error_is_extracted_from_completion() {
+        let value = serde_json::json!({
+            "method": "turn/completed",
+            "params": {
+                "turn": {
+                    "status": "failed",
+                    "error": {"message": "Audio input is not supported by this model"}
+                }
+            }
+        });
+        assert_eq!(
+            protocol_event_error(&value, "turn/completed").as_deref(),
+            Some("Audio input is not supported by this model")
+        );
     }
 
     #[test]

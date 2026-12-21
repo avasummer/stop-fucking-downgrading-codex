@@ -634,11 +634,17 @@ impl App {
     }
 
     pub(crate) fn handle_auto_mismatch(&mut self, record: &ProbeRecord) {
-        let detail = record
-            .analysis
-            .as_ref()
-            .map(|analysis| analysis.prediction_name.as_str())
-            .unwrap_or("unscored");
+        let audio_detail;
+        let detail = if record.fingerprint_kind == "astra63_audio" {
+            audio_detail = format!("native audio {}", record.audio_verdict);
+            audio_detail.as_str()
+        } else {
+            record
+                .analysis
+                .as_ref()
+                .map(|analysis| analysis.prediction_name.as_str())
+                .unwrap_or("unscored")
+        };
         match self.config.mismatch_action {
             MismatchAction::Notify => {
                 notify_mismatch(&format!("Fingerprint mismatch detected: {detail}"));
