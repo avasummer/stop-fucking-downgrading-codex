@@ -235,6 +235,7 @@ enum ProbeStage {
     Preparing,
     Compacting,
     Forking,
+    Requesting,
     Sampling,
     Verifying,
     Completed,
@@ -249,6 +250,7 @@ impl ProbeStage {
             Self::Preparing => "preparing",
             Self::Compacting => "compacting",
             Self::Forking => "forking",
+            Self::Requesting => "requesting",
             Self::Sampling => "sampling",
             Self::Verifying => "verifying",
             Self::Completed => "completed",
@@ -1320,6 +1322,7 @@ fn progress_ratio(app: &App) -> f64 {
                 0.20 + 0.40 * (app.progress_current as f64 / app.progress_total as f64)
             }
         }
+        ProbeStage::Requesting => 0.60,
         ProbeStage::Sampling => {
             if app.progress_total == 0 {
                 0.65
@@ -1337,6 +1340,7 @@ fn progress_label(app: &App) -> String {
     match app.stage {
         ProbeStage::Compacting
         | ProbeStage::Forking
+        | ProbeStage::Requesting
         | ProbeStage::Sampling
         | ProbeStage::Verifying => {
             format!(
@@ -1365,6 +1369,7 @@ fn stage_color(stage: ProbeStage) -> Color {
         ProbeStage::Verifying => Color::Magenta,
         ProbeStage::Compacting => Color::Blue,
         ProbeStage::Forking => Color::Yellow,
+        ProbeStage::Requesting => Color::LightYellow,
         ProbeStage::Sampling => Color::Cyan,
         _ => Color::LightBlue,
     }
@@ -2009,6 +2014,16 @@ fn run_probe(
         fork_thread_ids.push(fork_thread_id.clone());
         canaries.push(challenge.prompt.clone());
 
+        send_progress(
+            tx,
+            ProbeStage::Requesting,
+            current,
+            challenges.len(),
+            0,
+            0,
+            "",
+            &format!("requesting canary {current}/{}", challenges.len()),
+        );
         let turn = rpc(
             &mut socket,
             4 + (index as u64 * 2),
