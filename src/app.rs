@@ -24,8 +24,8 @@ use crate::{
     rpc::load_threads,
     sessions::{build_session_rows, load_preview},
     storage::{
-        expand_home, failed_probe_record, history_path, load_config, load_probe_history,
-        notify_mismatch, persist_probe, save_config, short_id,
+        current_timestamp_ms, expand_home, failed_probe_record, history_path, load_config,
+        load_probe_history, notify_mismatch, persist_probe, save_config, short_id,
     },
     ui::{draw, handle_config_key},
 };
@@ -61,7 +61,7 @@ pub(crate) struct App {
     pub(crate) spinner: usize,
     pub(crate) probe_plan: ProbePlan,
     pub(crate) auto_probe: bool,
-    pub(crate) next_probe: Option<Instant>,
+    pub(crate) monitor_next_probes: HashMap<String, Instant>,
     pub(crate) auto_cursor: usize,
     pub(crate) active_probe_ids: HashSet<String>,
     pub(crate) monitor_retries: HashMap<String, (usize, Instant)>,
@@ -82,9 +82,10 @@ impl App {
             config.auto_interval_secs = interval_secs.max(1);
         }
         let interval = Duration::from_secs(config.auto_interval_secs.max(1));
-        let has_monitoring = !config.monitored_thread_ids.is_empty();
         let history_path = history_path();
-        Self {
+        let probe_history = load_probe_history(&history_path);
+        let has_monitoring = !config.monitored_thread_ids.is_empty();
+        let mut app = Self {
             socket: expand_home(args.socket),
             session_limit: args.session_limit,
             explicit_thread: args.thread,
@@ -98,7 +99,7 @@ impl App {
             parent: None,
             last_probe: None,
             recent_probe: None,
-            probe_history: load_probe_history(&history_path),
+            probe_history,
             preview_thread_id: None,
             preview_messages: Vec::new(),
             preview_loading: false,
@@ -115,7 +116,7 @@ impl App {
             spinner: 0,
             probe_plan: ProbePlan::partial(config.partial_samples),
             auto_probe: has_monitoring,
-            next_probe: has_monitoring.then(Instant::now),
+            monitor_next_probes: HashMap::new(),
             auto_cursor: 0,
             active_probe_ids: HashSet::new(),
             monitor_retries: HashMap::new(),
@@ -124,7 +125,23 @@ impl App {
             quit_prompt: false,
             tx,
             rx,
+        };
+        let monitored_ids = app.config.monitored_thread_ids.clone();
+        for thread_id in monitored_ids {
+            app.schedule_monitor_from_last_success(&thread_id);
         }
+        app
+    }
+
+    fn schedule_monitor_from_last_success(&mut self, thread_id: &str) {
+        let now = Instant::now();
+        let last_success_ms = self
+            .probe_history
+            .get(thread_id)
+            .filter(|record| record.status == "completed" && record.timestamp_ms > 0)
+            .map(|record| record.timestamp_ms);
+        let due = monitor_deadline(last_success_ms, self.interval, current_timestamp_ms(), now);
+        self.monitor_next_probes.insert(thread_id.to_owned(), due);
     }
 
     pub(crate) fn start_reload(&mut self) {
@@ -203,31 +220,35 @@ impl App {
             }
             return;
         }
-        if self
-            .next_probe
-            .is_none_or(|deadline| Instant::now() < deadline)
-        {
+        let now = Instant::now();
+        let ids = self.config.monitored_thread_ids.clone();
+        let due_index = (0..ids.len())
+            .map(|offset| (self.auto_cursor.wrapping_add(offset)) % ids.len())
+            .find(|index| {
+                let thread_id = &ids[*index];
+                !self.active_probe_ids.contains(thread_id)
+                    && self
+                        .monitor_next_probes
+                        .get(thread_id)
+                        .is_none_or(|deadline| now >= *deadline)
+            });
+        let Some(index) = due_index else {
             return;
-        }
-        let ids = &self.config.monitored_thread_ids;
-        let thread_id = ids[self.auto_cursor % ids.len()].clone();
-        self.auto_cursor = self.auto_cursor.wrapping_add(1);
+        };
+        let thread_id = ids[index].clone();
+        self.auto_cursor = (index + 1) % ids.len();
         if let Some(thread) = self
             .threads
             .iter()
             .find(|thread| thread.id == thread_id)
             .cloned()
         {
-            if self.active_probe_ids.contains(&thread_id) {
-                self.next_probe = Some(Instant::now() + Duration::from_secs(1));
-                return;
-            }
             self.parent = Some(thread);
-            self.next_probe = None;
             self.monitor_retries.remove(&thread_id);
             self.start_probe(ProbePlan::auto(self.config.auto_samples));
         } else {
-            self.next_probe = Some(Instant::now() + self.interval);
+            self.monitor_next_probes
+                .insert(thread_id.clone(), now + Duration::from_secs(1));
             self.status = format!(
                 "Monitoring session {} is not in the current session list",
                 short_id(&thread_id)
@@ -287,13 +308,15 @@ impl App {
         {
             self.config.monitored_thread_ids.remove(index);
             self.monitor_retries.remove(&selected_id);
+            self.monitor_next_probes.remove(&selected_id);
             self.status = format!("Removed {} from Monitoring", short_id(&selected_id));
         } else {
             self.config.monitored_thread_ids.push(selected_id.clone());
+            self.monitor_next_probes
+                .insert(selected_id.clone(), Instant::now());
             self.status = format!("Added {} to Monitoring", short_id(&selected_id));
         }
         self.auto_probe = !self.config.monitored_thread_ids.is_empty();
-        self.next_probe = self.auto_probe.then(Instant::now);
         let _ = save_config(&self.config);
         self.selected_row = self
             .selected_row
@@ -305,6 +328,10 @@ impl App {
 
     pub(crate) fn save_config_status(&mut self) {
         self.interval = Duration::from_secs(self.config.auto_interval_secs.max(1));
+        let monitored_ids = self.config.monitored_thread_ids.clone();
+        for thread_id in monitored_ids {
+            self.schedule_monitor_from_last_success(&thread_id);
+        }
         match save_config(&self.config) {
             Ok(()) => self.status = "Configuration saved".into(),
             Err(error) => self.status = format!("Configuration save failed: {error:#}"),
@@ -489,7 +516,7 @@ impl App {
                                 .contains(&record.parent_thread_id)
                             {
                                 self.monitor_retries.remove(&record.parent_thread_id);
-                                self.next_probe = Some(Instant::now() + self.interval);
+                                self.schedule_monitor_from_last_success(&record.parent_thread_id);
                             }
                         }
                         Err(error) => {
@@ -518,7 +545,10 @@ impl App {
                                     self.last_probe = Some(record.clone());
                                     self.recent_probe = Some(record);
                                     self.monitor_retries.remove(&parent_thread_id);
-                                    self.next_probe = Some(Instant::now() + self.interval);
+                                    self.monitor_next_probes.insert(
+                                        parent_thread_id.clone(),
+                                        Instant::now() + self.interval,
+                                    );
                                     self.status = format!(
                                         "MONITORING FAILED after 3 attempts · {}",
                                         short_id(&parent_thread_id)
@@ -651,12 +681,26 @@ fn run_tui(
 }
 
 fn run_background(app: &mut App) -> Result<()> {
-    app.next_probe = Some(Instant::now());
     loop {
         app.poll_events();
         app.maybe_start_auto_probe();
         thread::sleep(Duration::from_millis(200));
     }
+}
+
+fn monitor_deadline(
+    last_success_ms: Option<u64>,
+    interval: Duration,
+    now_ms: u64,
+    now: Instant,
+) -> Instant {
+    last_success_ms
+        .filter(|timestamp_ms| *timestamp_ms > 0)
+        .map(|timestamp_ms| {
+            let elapsed = Duration::from_millis(now_ms.saturating_sub(timestamp_ms));
+            now + interval.saturating_sub(elapsed)
+        })
+        .unwrap_or(now)
 }
 
 pub(crate) fn run() -> Result<()> {
@@ -686,4 +730,37 @@ pub(crate) fn run() -> Result<()> {
         run_background(&mut app)?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::monitor_deadline;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn overdue_success_is_ready_immediately() {
+        let now = Instant::now();
+        assert_eq!(
+            monitor_deadline(Some(1_000), Duration::from_secs(480), 601_000, now,),
+            now
+        );
+    }
+
+    #[test]
+    fn interval_is_measured_from_success() {
+        let now = Instant::now();
+        assert_eq!(
+            monitor_deadline(Some(1_000), Duration::from_secs(480), 121_000, now,),
+            now + Duration::from_secs(360)
+        );
+    }
+
+    #[test]
+    fn missing_success_is_ready_now() {
+        let now = Instant::now();
+        assert_eq!(
+            monitor_deadline(None, Duration::from_secs(480), 1_000, now),
+            now
+        );
+    }
 }

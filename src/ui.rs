@@ -512,7 +512,7 @@ pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
                     .add_modifier(Modifier::BOLD),
             )),
             Line::from(format!(
-                "{} seconds between monitored sessions",
+                "{} seconds after each successful sample",
                 app.config.auto_interval_secs
             )),
         ]),
@@ -548,7 +548,7 @@ pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
                 .fg(Color::LightBlue)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from("Every session in Monitoring is probed automatically on the interval."),
+        Line::from("Each session is probed after this interval from its last successful sample."),
         Line::from(format!(
             "{} sessions currently selected",
             app.config.monitored_thread_ids.len()
