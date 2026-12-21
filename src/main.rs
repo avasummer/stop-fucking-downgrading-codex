@@ -1838,7 +1838,7 @@ fn notify_mismatch(message: &str) {
         .args([
             "-e",
             &format!(
-                "display notification \"{}\" with title \"Codex Fingerprint\"",
+                "display notification \"{}\" with title \"Codex Fingerprint\" subtitle \"Model fingerprint monitor\" sound name \"Glass\"",
                 escaped
             ),
         ])
