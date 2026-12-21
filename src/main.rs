@@ -9,7 +9,7 @@ use lmfpd::{Analysis, Detector, LoadOptions, Output, generate_challenges};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Alignment, Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
     widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
@@ -42,7 +42,7 @@ struct Args {
     session_limit: usize,
     #[arg(long, help = "Add and preselect an explicit parent thread ID")]
     thread: Option<String>,
-    #[arg(long, help = "Automatic probe interval in seconds")]
+    #[arg(long, help = "Monitoring probe interval in seconds")]
     interval_secs: Option<u64>,
 }
 
@@ -245,7 +245,7 @@ enum ProbeStage {
 impl ProbeStage {
     fn label(self) -> &'static str {
         match self {
-            Self::Idle => "idle",
+            Self::Idle => "waiting",
             Self::Loading => "loading",
             Self::Preparing => "preparing",
             Self::Compacting => "compacting",
@@ -332,6 +332,7 @@ struct App {
     next_probe: Option<Instant>,
     auto_cursor: usize,
     config_open: bool,
+    config_cursor: usize,
     quit_prompt: bool,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
@@ -380,6 +381,7 @@ impl App {
             next_probe: config.resident.then(Instant::now),
             auto_cursor: 0,
             config_open: false,
+            config_cursor: 0,
             quit_prompt: false,
             tx,
             rx,
@@ -430,27 +432,8 @@ impl App {
         });
     }
 
-    fn toggle_auto_probe(&mut self) {
-        if self.config.monitored_thread_ids.is_empty() {
-            self.status = "Press m on a session to add it to Monitoring first".into();
-            return;
-        }
-        self.auto_probe = !self.auto_probe;
-        self.next_probe = self.auto_probe.then(Instant::now);
-        self.status = if self.auto_probe {
-            format!(
-                "Automatic probes enabled for {} sessions every {} seconds",
-                self.config.monitored_thread_ids.len(),
-                self.config.auto_interval_secs
-            )
-        } else {
-            "Automatic probes disabled".into()
-        };
-    }
-
     fn maybe_start_auto_probe(&mut self) {
-        if self.auto_probe
-            && !self.busy
+        if !self.busy
             && !self.config.monitored_thread_ids.is_empty()
             && self
                 .next_probe
@@ -526,6 +509,8 @@ impl App {
             self.config.monitored_thread_ids.push(thread.id.clone());
             self.status = format!("Added {} to Monitoring", short_id(&thread.id));
         }
+        self.auto_probe = !self.config.monitored_thread_ids.is_empty();
+        self.next_probe = self.auto_probe.then(Instant::now);
         let _ = save_config(&self.config);
         self.selected_row = self
             .selected_row
@@ -719,11 +704,11 @@ impl App {
         match self.config.mismatch_action {
             MismatchAction::Notify => {
                 notify_mismatch(&format!("Fingerprint mismatch detected: {detail}"));
-                self.status = format!("AUTO MISMATCH · notified · {detail}");
+                self.status = format!("MONITORING MISMATCH · notified · {detail}");
             }
             MismatchAction::ForkContinueTodo => {
                 notify_mismatch(&format!("AUTO MISMATCH · fork continue TODO · {detail}"));
-                self.status = format!("AUTO MISMATCH · fork continue TODO · {detail}");
+                self.status = format!("MONITORING MISMATCH · fork continue TODO · {detail}");
             }
         }
     }
@@ -808,7 +793,6 @@ fn run_tui(
                         app.start_probe(ProbePlan::partial(app.config.partial_samples))
                     }
                     KeyCode::Char('P') => app.start_probe(ProbePlan::full()),
-                    KeyCode::Char('a') => app.toggle_auto_probe(),
                     KeyCode::Char('m') => app.toggle_monitoring(),
                     KeyCode::Char('c') => app.config_open = true,
                     _ => {}
@@ -819,7 +803,6 @@ fn run_tui(
 }
 
 fn run_background(app: &mut App) -> Result<()> {
-    app.auto_probe = true;
     app.next_probe = Some(Instant::now());
     loop {
         app.poll_events();
@@ -881,6 +864,14 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 app.progress_numbers, app.progress_output_chars
             ),
             Style::default().fg(Color::LightBlue),
+        ),
+        Span::raw("  "),
+        Span::styled(
+            format!(
+                "monitoring {} sessions",
+                app.config.monitored_thread_ids.len()
+            ),
+            Style::default().fg(Color::DarkGray),
         ),
     ]);
     frame.render_widget(Paragraph::new(monitor_line), monitor_rows[0]);
@@ -1131,24 +1122,21 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .wrap(Wrap { trim: true });
     frame.render_widget(result_block, right[1]);
 
-    let footer = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
-        .split(areas[2]);
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
+    let keys = if frame.area().width < 110 {
+        "↑↓ move · Enter parent · m monitor · p/P probe · c config · q quit"
+    } else {
+        "↑↓ move · Enter parent · m monitor · p partial · P full · c config · q quit"
+    };
+    let footer_lines = vec![
+        Line::from(vec![
             Span::styled("status ", Style::default().fg(Color::DarkGray)),
             Span::styled(&app.status, Style::default().fg(Color::Gray)),
-        ])),
-        footer[0],
-    );
+        ]),
+        Line::from(Span::styled(keys, Style::default().fg(Color::DarkGray))),
+    ];
     frame.render_widget(
-        Paragraph::new(
-            "↑↓ move · Enter parent · m monitor · p/P probe · a auto · c config · q quit",
-        )
-        .alignment(Alignment::Right)
-        .style(Style::default().fg(Color::DarkGray)),
-        footer[1],
+        Paragraph::new(footer_lines).wrap(Wrap { trim: true }),
+        areas[2],
     );
 
     if app.config_open {
@@ -1166,41 +1154,45 @@ fn handle_config_key(app: &mut App, key: KeyCode) -> bool {
             app.config_open = false;
             app.quit_prompt = true;
         }
-        KeyCode::Char('[') => {
-            app.config.partial_samples = app.config.partial_samples.saturating_sub(1).max(1);
-            app.probe_plan = ProbePlan::partial(app.config.partial_samples);
-            app.save_config_status();
+        KeyCode::Up | KeyCode::Char('k') => {
+            app.config_cursor = app.config_cursor.saturating_sub(1);
         }
-        KeyCode::Char(']') => {
-            app.config.partial_samples = (app.config.partial_samples + 1).min(3);
-            app.probe_plan = ProbePlan::partial(app.config.partial_samples);
-            app.save_config_status();
+        KeyCode::Down | KeyCode::Char('j') => {
+            app.config_cursor = (app.config_cursor + 1).min(3);
         }
-        KeyCode::Char('-') => {
-            app.config.auto_samples = app.config.auto_samples.saturating_sub(1).max(1);
-            app.save_config_status();
-        }
-        KeyCode::Char('=') | KeyCode::Char('+') => {
-            app.config.auto_samples = (app.config.auto_samples + 1).min(3);
-            app.save_config_status();
-        }
-        KeyCode::Char(',') => {
-            app.config.auto_interval_secs =
-                app.config.auto_interval_secs.saturating_sub(60).max(60);
-            app.save_config_status();
-        }
-        KeyCode::Char('.') => {
-            app.config.auto_interval_secs = (app.config.auto_interval_secs + 60).min(86_400);
-            app.save_config_status();
-        }
-        KeyCode::Char('n') => {
-            app.config.mismatch_action = app.config.mismatch_action.next();
-            app.save_config_status();
-        }
+        KeyCode::Left => adjust_config_value(app, -1),
+        KeyCode::Right | KeyCode::Enter => adjust_config_value(app, 1),
         KeyCode::Char('s') => app.save_config_status(),
         _ => {}
     }
     true
+}
+
+fn adjust_config_value(app: &mut App, direction: i64) {
+    match app.config_cursor {
+        0 => {
+            app.config.partial_samples = if direction < 0 {
+                app.config.partial_samples.saturating_sub(1).max(1)
+            } else {
+                (app.config.partial_samples + 1).min(3)
+            };
+            app.probe_plan = ProbePlan::partial(app.config.partial_samples);
+        }
+        1 => {
+            app.config.auto_samples = if direction < 0 {
+                app.config.auto_samples.saturating_sub(1).max(1)
+            } else {
+                (app.config.auto_samples + 1).min(3)
+            };
+        }
+        2 => {
+            let interval = app.config.auto_interval_secs as i64 + direction * 60;
+            app.config.auto_interval_secs = interval.clamp(60, 86_400) as u64;
+        }
+        3 => app.config.mismatch_action = app.config.mismatch_action.next(),
+        _ => {}
+    }
+    app.save_config_status();
 }
 
 fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
@@ -1223,59 +1215,91 @@ fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
 }
 
 fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
-    let area = centered_rect(72, 68, frame.area());
+    let area = centered_rect(72, 64, frame.area());
     frame.render_widget(Clear, area);
-    let lines = vec![
+    let block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Magenta))
+        .title(" Config · ↑↓ select · ←→ change ");
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    let sections = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Min(9), Constraint::Length(6)])
+        .split(inner);
+    let items = vec![
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                "Partial samples",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "{} samples · p uses this value",
+                app.config.partial_samples
+            )),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                "Monitoring samples",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "{} samples per monitored session",
+                app.config.auto_samples
+            )),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                "Monitoring interval",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(format!(
+                "{} seconds between monitored sessions",
+                app.config.auto_interval_secs
+            )),
+        ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                "Mismatch action",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(app.config.mismatch_action.label()),
+        ]),
+    ];
+    let mut state = ListState::default();
+    state.select(Some(app.config_cursor));
+    let list = List::new(items)
+        .highlight_style(Style::default().bg(Color::Rgb(55, 35, 75)).fg(Color::White))
+        .highlight_symbol("▸ ");
+    frame.render_stateful_widget(list, sections[0], &mut state);
+    let explanation = Paragraph::new(vec![
         Line::from(Span::styled(
-            "Probe settings",
+            "Monitoring is the target set",
             Style::default()
-                .fg(Color::Cyan)
+                .fg(Color::LightBlue)
                 .add_modifier(Modifier::BOLD),
         )),
-        Line::from(""),
+        Line::from("Every session in Monitoring is probed automatically on the interval."),
         Line::from(format!(
-            "partial samples     {}     [ / ]",
-            app.config.partial_samples
-        )),
-        Line::from(format!(
-            "auto samples        {}     - / =",
-            app.config.auto_samples
-        )),
-        Line::from(format!(
-            "auto interval       {}s    , / .",
-            app.config.auto_interval_secs
-        )),
-        Line::from(format!(
-            "mismatch action     {}     n",
-            app.config.mismatch_action.label()
-        )),
-        Line::from(format!(
-            "resident state      {}",
-            if app.config.resident { "on" } else { "off" }
-        )),
-        Line::from(format!(
-            "monitoring sessions  {}",
+            "{} sessions currently selected",
             app.config.monitored_thread_ids.len()
         )),
-        Line::from(""),
         Line::from(Span::styled(
-            "fork + continue + abort original is TODO and disabled",
+            "fork + continue + abort original remains TODO",
             Style::default().fg(Color::Yellow),
         )),
-        Line::from("s save · c/Esc close"),
-    ];
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Magenta))
-                    .title(" Config "),
-            )
-            .style(Style::default().bg(Color::Rgb(17, 22, 35)))
-            .wrap(Wrap { trim: true }),
-        area,
-    );
+        Line::from("s save · c/Esc close · q exit prompt"),
+    ])
+    .wrap(Wrap { trim: true });
+    frame.render_widget(explanation, sections[1]);
 }
 
 fn draw_quit_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
@@ -1312,7 +1336,7 @@ fn draw_quit_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
 
 fn progress_ratio(app: &App) -> f64 {
     match app.stage {
-        ProbeStage::Idle | ProbeStage::Loading => 0.04,
+        ProbeStage::Idle | ProbeStage::Loading => 0.0,
         ProbeStage::Preparing => 0.16,
         ProbeStage::Compacting => 0.28,
         ProbeStage::Forking => {

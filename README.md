@@ -15,13 +15,12 @@ Model fingerprint scoring uses the open-source lmfpd Rust SDK and its published 
 - Enter selects the parent session
 - p runs a partial one-sample fingerprint probe
 - P runs a full three-sample fingerprint probe with calibrated ranking
-- a toggles automatic probes
 - m moves the selected session into or out of the Monitoring list
 - c opens persistent configuration
 - r reloads sessions
 - q asks whether to keep a resident background monitor or close
 
-Automatic probes default to every 900 seconds and can be changed with `--interval-secs`.
+Sessions in Monitoring are probed automatically every 900 seconds by default. The interval can be changed with `--interval-secs` or from Config.
 Completed probes are appended to `~/.codex/codex-fingerprint/probes.jsonl`. Configuration is stored in `~/.codex/codex-fingerprint/config.json`. The TUI shows the latest session messages, probe ranking, confidence when available, sample count, number count, latest absolute and relative probe time, and live probe progress.
 
 When the current thread is not visible near the top of the session list, pass it explicitly with `--thread THREAD_ID`.
