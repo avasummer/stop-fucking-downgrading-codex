@@ -261,6 +261,7 @@ impl ProbeStage {
 
 #[derive(Debug, Clone)]
 struct ProbeProgress {
+    parent_thread_id: String,
     stage: ProbeStage,
     current: usize,
     total: usize,
@@ -303,7 +304,10 @@ enum UiEvent {
         result: Result<PreviewData, String>,
     },
     Progress(ProbeProgress),
-    Probe(Result<ProbeRecord, String>),
+    Probe {
+        parent_thread_id: String,
+        result: Result<ProbeRecord, String>,
+    },
 }
 
 struct App {
@@ -339,10 +343,8 @@ struct App {
     auto_probe: bool,
     next_probe: Option<Instant>,
     auto_cursor: usize,
-    active_probe_parent_id: Option<String>,
-    monitor_retry_thread_id: Option<String>,
-    monitor_attempt: usize,
-    monitor_retry_due: Option<Instant>,
+    active_probe_ids: HashSet<String>,
+    monitor_retries: HashMap<String, (usize, Instant)>,
     config_open: bool,
     config_cursor: usize,
     quit_prompt: bool,
@@ -395,10 +397,8 @@ impl App {
             auto_probe: has_monitoring,
             next_probe: has_monitoring.then(Instant::now),
             auto_cursor: 0,
-            active_probe_parent_id: None,
-            monitor_retry_thread_id: None,
-            monitor_attempt: 0,
-            monitor_retry_due: None,
+            active_probe_ids: HashSet::new(),
+            monitor_retries: HashMap::new(),
             config_open: false,
             config_cursor: 0,
             quit_prompt: false,
@@ -429,10 +429,12 @@ impl App {
             self.status = "Select a parent session first".into();
             return;
         };
-        if self.busy {
+        if self.active_probe_ids.contains(&parent.id) {
+            self.status = format!("Probe already running for {}", short_id(&parent.id));
             return;
         }
-        self.active_probe_parent_id = Some(parent.id.clone());
+        let parent_thread_id = parent.id.clone();
+        self.active_probe_ids.insert(parent_thread_id.clone());
         self.probe_plan = plan;
         self.busy = true;
         self.stage = ProbeStage::Preparing;
@@ -448,26 +450,26 @@ impl App {
         let tx = self.tx.clone();
         thread::spawn(move || {
             let result = run_probe(&socket, &parent, plan, &tx).map_err(|e| format!("{e:#}"));
-            let _ = tx.send(UiEvent::Probe(result));
+            let _ = tx.send(UiEvent::Probe {
+                parent_thread_id,
+                result,
+            });
         });
     }
 
     fn maybe_start_auto_probe(&mut self) {
-        if self.busy || self.config.monitored_thread_ids.is_empty() {
+        if self.config.monitored_thread_ids.is_empty() {
             return;
         }
-        if let Some(retry_id) = self.monitor_retry_thread_id.clone()
-            && !self.config.monitored_thread_ids.contains(&retry_id)
-        {
-            self.monitor_retry_thread_id = None;
-            self.monitor_retry_due = None;
-            self.monitor_attempt = 0;
-            return;
-        }
-        if let Some(retry_id) = self.monitor_retry_thread_id.clone()
-            && self
-                .monitor_retry_due
-                .is_some_and(|deadline| Instant::now() >= deadline)
+        self.monitor_retries
+            .retain(|thread_id, _| self.config.monitored_thread_ids.contains(thread_id));
+        let retry_id = self
+            .monitor_retries
+            .iter()
+            .find(|(_, (_, deadline))| Instant::now() >= *deadline)
+            .map(|(thread_id, _)| thread_id.clone());
+        if let Some(retry_id) = retry_id
+            && !self.active_probe_ids.contains(&retry_id)
         {
             if let Some(thread) = self
                 .threads
@@ -476,7 +478,7 @@ impl App {
                 .cloned()
             {
                 self.parent = Some(thread);
-                self.monitor_retry_due = None;
+                self.monitor_retries.remove(&retry_id);
                 self.start_probe(ProbePlan::auto(self.config.auto_samples));
             }
             return;
@@ -496,10 +498,13 @@ impl App {
             .find(|thread| thread.id == thread_id)
             .cloned()
         {
+            if self.active_probe_ids.contains(&thread_id) {
+                self.next_probe = Some(Instant::now() + Duration::from_secs(1));
+                return;
+            }
             self.parent = Some(thread);
             self.next_probe = None;
-            self.monitor_retry_thread_id = None;
-            self.monitor_attempt = 1;
+            self.monitor_retries.remove(&thread_id);
             self.start_probe(ProbePlan::auto(self.config.auto_samples));
         } else {
             self.next_probe = Some(Instant::now() + self.interval);
@@ -561,11 +566,7 @@ impl App {
             .position(|id| id == &selected_id)
         {
             self.config.monitored_thread_ids.remove(index);
-            if self.monitor_retry_thread_id.as_deref() == Some(selected_id.as_str()) {
-                self.monitor_retry_thread_id = None;
-                self.monitor_retry_due = None;
-                self.monitor_attempt = 0;
-            }
+            self.monitor_retries.remove(&selected_id);
             self.status = format!("Removed {} from Monitoring", short_id(&selected_id));
         } else {
             self.config.monitored_thread_ids.push(selected_id.clone());
@@ -729,14 +730,26 @@ impl App {
                     self.progress_numbers = progress.number_count;
                     self.progress_output_chars = progress.output_chars;
                     self.progress_stream = progress.stream_line;
-                    self.progress_message = progress.message;
+                    self.progress_message = format!(
+                        "{} · {}",
+                        short_id(&progress.parent_thread_id),
+                        progress.message
+                    );
                 }
-                UiEvent::Probe(result) => {
-                    self.busy = false;
+                UiEvent::Probe {
+                    parent_thread_id,
+                    result,
+                } => {
+                    self.active_probe_ids.remove(&parent_thread_id);
+                    self.busy = !self.active_probe_ids.is_empty();
                     match result {
                         Ok(record) => {
                             self.stage = ProbeStage::Completed;
-                            self.status = format!("Probe completed: {}", record.status);
+                            self.status = format!(
+                                "Probe completed {}: {}",
+                                short_id(&parent_thread_id),
+                                record.status
+                            );
                             let _ = persist_probe(&self.history_path, &record);
                             self.probe_history
                                 .insert(record.parent_thread_id.clone(), record.clone());
@@ -746,56 +759,53 @@ impl App {
                                 .config
                                 .monitored_thread_ids
                                 .contains(&record.parent_thread_id)
-                                && !self.probe_matches_expected()
+                                && !self.probe_matches_expected(&record)
                             {
-                                self.handle_auto_mismatch();
+                                self.handle_auto_mismatch(&record);
                             }
                             if self
                                 .config
                                 .monitored_thread_ids
                                 .contains(&record.parent_thread_id)
                             {
-                                self.monitor_retry_thread_id = None;
-                                self.monitor_retry_due = None;
-                                self.monitor_attempt = 0;
+                                self.monitor_retries.remove(&record.parent_thread_id);
                                 self.next_probe = Some(Instant::now() + self.interval);
                             }
-                            self.active_probe_parent_id = None;
                         }
                         Err(error) => {
                             self.stage = ProbeStage::Failed;
-                            let parent_id = self.active_probe_parent_id.take();
-                            if let Some(parent_id) =
-                                parent_id.filter(|id| self.config.monitored_thread_ids.contains(id))
-                            {
-                                if self.monitor_attempt < 3 {
-                                    self.monitor_attempt += 1;
-                                    self.monitor_retry_thread_id = Some(parent_id.clone());
-                                    self.monitor_retry_due =
-                                        Some(Instant::now() + Duration::from_secs(1));
+                            if self.config.monitored_thread_ids.contains(&parent_thread_id) {
+                                let entry = self
+                                    .monitor_retries
+                                    .entry(parent_thread_id.clone())
+                                    .or_insert((1, Instant::now()));
+                                if entry.0 < 3 {
+                                    entry.0 += 1;
+                                    entry.1 = Instant::now() + Duration::from_secs(1);
                                     self.status = format!(
                                         "Monitoring sample failed · retry {}/3 · {}",
-                                        self.monitor_attempt,
-                                        short_id(&parent_id)
+                                        entry.0,
+                                        short_id(&parent_thread_id)
                                     );
                                 } else {
-                                    let record =
-                                        failed_probe_record(&parent_id, self.probe_plan.label);
+                                    let record = failed_probe_record(
+                                        &parent_thread_id,
+                                        self.probe_plan.label,
+                                    );
                                     let _ = persist_probe(&self.history_path, &record);
-                                    self.probe_history.insert(parent_id.clone(), record.clone());
+                                    self.probe_history
+                                        .insert(parent_thread_id.clone(), record.clone());
                                     self.last_probe = Some(record.clone());
                                     self.recent_probe = Some(record);
-                                    self.monitor_retry_thread_id = None;
-                                    self.monitor_retry_due = None;
-                                    self.monitor_attempt = 0;
+                                    self.monitor_retries.remove(&parent_thread_id);
                                     self.next_probe = Some(Instant::now() + self.interval);
                                     self.status = format!(
                                         "MONITORING FAILED after 3 attempts · {}",
-                                        short_id(&parent_id)
+                                        short_id(&parent_thread_id)
                                     );
                                     notify_mismatch(&format!(
                                         "Monitoring failed after 3 attempts for {}: {}",
-                                        short_id(&parent_id),
+                                        short_id(&parent_thread_id),
                                         error
                                     ));
                                 }
@@ -816,11 +826,12 @@ impl App {
         }
     }
 
-    fn probe_matches_expected(&self) -> bool {
-        let Some(parent) = &self.parent else {
-            return true;
-        };
-        let Some(record) = &self.last_probe else {
+    fn probe_matches_expected(&self, record: &ProbeRecord) -> bool {
+        let Some(parent) = self
+            .threads
+            .iter()
+            .find(|thread| thread.id == record.parent_thread_id)
+        else {
             return true;
         };
         let Some(analysis) = &record.analysis else {
@@ -838,11 +849,10 @@ impl App {
             || expected.contains(&analysis.prediction_name.to_ascii_lowercase())
     }
 
-    fn handle_auto_mismatch(&mut self) {
-        let detail = self
-            .last_probe
+    fn handle_auto_mismatch(&mut self, record: &ProbeRecord) {
+        let detail = record
+            .analysis
             .as_ref()
-            .and_then(|record| record.analysis.as_ref())
             .map(|analysis| analysis.prediction_name.as_str())
             .unwrap_or("unscored");
         match self.config.mismatch_action {
@@ -2249,8 +2259,10 @@ fn run_probe(
     tx: &Sender<UiEvent>,
 ) -> Result<ProbeRecord> {
     let started = Instant::now();
+    let parent_thread_id = parent.id.as_str();
     send_progress(
         tx,
+        parent_thread_id,
         ProbeStage::Preparing,
         0,
         plan.samples,
@@ -2265,6 +2277,7 @@ fn run_probe(
 
     send_progress(
         tx,
+        parent_thread_id,
         ProbeStage::Preparing,
         0,
         plan.samples,
@@ -2286,6 +2299,7 @@ fn run_probe(
             if is_compaction_event(value) {
                 send_progress(
                     tx,
+                    parent_thread_id,
                     ProbeStage::Compacting,
                     0,
                     plan.samples,
@@ -2307,6 +2321,7 @@ fn run_probe(
         let current = index + 1;
         send_progress(
             tx,
+            parent_thread_id,
             ProbeStage::Forking,
             current,
             challenges.len(),
@@ -2342,6 +2357,7 @@ fn run_probe(
 
         send_progress(
             tx,
+            parent_thread_id,
             ProbeStage::Requesting,
             current,
             challenges.len(),
@@ -2365,7 +2381,8 @@ fn run_probe(
             .ok_or_else(|| anyhow!("turn response has no turn id"))?
             .to_string();
         probe_turn_ids.push(turn_id);
-        let output = collect_turn_output(&mut socket, tx, current, challenges.len())?;
+        let output =
+            collect_turn_output(&mut socket, tx, parent_thread_id, current, challenges.len())?;
         if output.is_empty() {
             return Err(anyhow!("probe completed without an agent message"));
         }
@@ -2375,6 +2392,7 @@ fn run_probe(
     let detector = Detector::load(&LoadOptions::default()).context("load lmfpd reference bank")?;
     send_progress(
         tx,
+        parent_thread_id,
         ProbeStage::Verifying,
         challenges.len(),
         challenges.len(),
@@ -2434,6 +2452,7 @@ fn run_probe(
 #[allow(clippy::too_many_arguments)]
 fn send_progress(
     tx: &Sender<UiEvent>,
+    parent_thread_id: &str,
     stage: ProbeStage,
     current: usize,
     total: usize,
@@ -2443,6 +2462,7 @@ fn send_progress(
     message: &str,
 ) {
     let _ = tx.send(UiEvent::Progress(ProbeProgress {
+        parent_thread_id: parent_thread_id.into(),
         stage,
         current,
         total,
@@ -2456,6 +2476,7 @@ fn send_progress(
 fn collect_turn_output(
     socket: &mut WebSocket<UnixStream>,
     tx: &Sender<UiEvent>,
+    parent_thread_id: &str,
     current: usize,
     total: usize,
 ) -> Result<String> {
@@ -2475,6 +2496,7 @@ fn collect_turn_output(
         if is_compaction_event(&value) {
             send_progress(
                 tx,
+                parent_thread_id,
                 ProbeStage::Compacting,
                 current,
                 total,
@@ -2493,6 +2515,7 @@ fn collect_turn_output(
             output.push_str(delta);
             send_progress(
                 tx,
+                parent_thread_id,
                 ProbeStage::Sampling,
                 current,
                 total,
@@ -2516,6 +2539,7 @@ fn collect_turn_output(
         if method == "turn/completed" {
             send_progress(
                 tx,
+                parent_thread_id,
                 ProbeStage::Sampling,
                 current,
                 total,
