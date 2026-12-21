@@ -1,0 +1,22 @@
+# codex-fingerprint-tui
+
+A local TUI for checking whether a running Codex session still behaves like its expected model.
+
+The monitor uses Codex app-server thread/fork with experimentalPredictionMode=true and ephemeral=true, keeps the fork and turn/start on one WebSocket connection, and injects a canary prompt into the fork. The full inherited tool catalog is preserved.
+
+Model fingerprint scoring uses the open-source lmfpd Rust SDK and its published reference bank.
+
+## Keys
+
+- j or down selects the next session
+- k or up selects the previous session
+- Enter selects the parent session
+- p runs one ephemeral fingerprint probe
+- a toggles automatic probes
+- r reloads sessions
+- q quits
+
+Automatic probes default to every 900 seconds and can be changed with `--interval-secs`.
+Completed probes are appended to `~/.codex/codex-fingerprint/probes.jsonl`.
+
+When the current thread is not visible near the top of the session list, pass it explicitly with `--thread THREAD_ID`.

@@ -1,0 +1,16 @@
+[package]
+name = "codex-fingerprint-tui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "TUI for monitoring Codex model fingerprints through prediction forks"
+
+[dependencies]
+anyhow = "1.0"
+clap = { version = "4.5", features = ["derive"] }
+crossterm = "0.29"
+lmfpd = "0.4.0"
+ratatui = "0.30"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+tungstenite = "0.28"
