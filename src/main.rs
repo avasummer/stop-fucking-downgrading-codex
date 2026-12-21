@@ -19,7 +19,7 @@ use serde_json::{Value, json};
 use std::{
     fs,
     fs::OpenOptions,
-    io::{self, Read, Write},
+    io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
     process::{Child, Command, Stdio},
@@ -58,6 +58,8 @@ struct ThreadInfo {
     name: Option<String>,
     #[serde(default)]
     model: Option<String>,
+    #[serde(default)]
+    path: Option<PathBuf>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -212,6 +214,7 @@ impl App {
                                             preview: "Explicit parent thread".into(),
                                             name: Some("Explicit parent thread".into()),
                                             model: None,
+                                            path: None,
                                         },
                                     );
                                     self.selected = 0;
@@ -679,7 +682,18 @@ struct SnapshotServer {
 impl SnapshotServer {
     fn start(parent: &ThreadInfo) -> Result<Self> {
         let codex_home = expand_home("~/.codex".into());
-        let source_rollout = find_rollout_path(&codex_home, &parent.id)?;
+        let sessions_root = codex_home.join("sessions");
+        let source_rollout = parent
+            .path
+            .clone()
+            .filter(|path| path.starts_with(&sessions_root) && path.is_file())
+            .or_else(|| find_latest_rollout_path(&codex_home, &parent.id).ok())
+            .ok_or_else(|| {
+                anyhow!(
+                    "cannot find persisted rollout for thread {}",
+                    short_id(&parent.id)
+                )
+            })?;
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
@@ -689,14 +703,11 @@ impl SnapshotServer {
         // that budget before the socket name is appended.
         let root = PathBuf::from(format!("/tmp/cfp-{stamp}"));
         let relative = source_rollout
-            .strip_prefix(codex_home.join("sessions"))
+            .strip_prefix(&sessions_root)
             .context("rollout is outside Codex sessions")?;
         let rollout_path = root.join("sessions").join(relative);
-        if let Some(parent_dir) = rollout_path.parent() {
-            fs::create_dir_all(parent_dir)?;
-        }
         fs::create_dir_all(&root)?;
-        fs::copy(&source_rollout, &rollout_path)?;
+        copy_rollout_lineage(&codex_home, &root, source_rollout.clone())?;
 
         let config = codex_home.join("config.toml");
         if config.exists() {
@@ -752,7 +763,7 @@ impl Drop for SnapshotServer {
     }
 }
 
-fn find_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<PathBuf> {
+fn find_latest_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<PathBuf> {
     let root = codex_home.join("sessions");
     let mut pending = vec![root];
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -780,6 +791,89 @@ fn find_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<PathBuf> {
     best.map(|(_, path)| path).ok_or_else(|| {
         anyhow!(
             "cannot find persisted rollout for thread {}",
+            short_id(thread_id)
+        )
+    })
+}
+
+fn copy_rollout_lineage(
+    codex_home: &PathBuf,
+    snapshot_root: &PathBuf,
+    initial: PathBuf,
+) -> Result<()> {
+    let sessions_root = codex_home.join("sessions");
+    let mut pending = vec![initial];
+    let mut copied = std::collections::HashSet::new();
+
+    while let Some(source) = pending.pop() {
+        let source = fs::canonicalize(source)?;
+        if !copied.insert(source.clone()) {
+            continue;
+        }
+
+        let relative = source
+            .strip_prefix(&sessions_root)
+            .context("rollout lineage is outside Codex sessions")?;
+        let destination = snapshot_root.join("sessions").join(relative);
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::copy(&source, &destination)?;
+
+        if let Some(source_thread_id) = history_base_thread_id(&source)? {
+            let source_rollout = find_lineage_rollout_path(codex_home, &source_thread_id)?;
+            pending.push(source_rollout);
+        }
+    }
+
+    Ok(())
+}
+
+fn history_base_thread_id(path: &PathBuf) -> Result<Option<String>> {
+    let file = fs::File::open(path)?;
+    let mut reader = BufReader::new(file);
+    let mut first_line = String::new();
+    reader.read_line(&mut first_line)?;
+    if first_line.trim().is_empty() {
+        return Ok(None);
+    }
+    let value: Value = serde_json::from_str(&first_line)
+        .with_context(|| format!("parse rollout metadata in {}", path.display()))?;
+    Ok(value
+        .pointer("/payload/history_base/thread_id")
+        .and_then(Value::as_str)
+        .map(str::to_owned))
+}
+
+fn find_lineage_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<PathBuf> {
+    let root = codex_home.join("sessions");
+    let suffix = format!("{thread_id}.jsonl");
+    let mut pending = vec![root];
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if !name.ends_with(&suffix) {
+                continue;
+            }
+            let modified = entry.metadata()?.modified().unwrap_or(UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(current, _)| modified > *current) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path).ok_or_else(|| {
+        anyhow!(
+            "cannot find source rollout for paginated history thread {}",
             short_id(thread_id)
         )
     })
