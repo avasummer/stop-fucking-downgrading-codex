@@ -9,10 +9,10 @@ use lmfpd::{Analysis, Detector, LoadOptions, Output, generate_challenges};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Alignment, Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -42,12 +42,8 @@ struct Args {
     session_limit: usize,
     #[arg(long, help = "Add and preselect an explicit parent thread ID")]
     thread: Option<String>,
-    #[arg(
-        long,
-        default_value_t = 900,
-        help = "Automatic probe interval in seconds"
-    )]
-    interval_secs: u64,
+    #[arg(long, help = "Automatic probe interval in seconds")]
+    interval_secs: Option<u64>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -102,28 +98,134 @@ struct ProbeRecord {
     outputs: Vec<String>,
     analysis: Option<Analysis>,
     status: String,
+    #[serde(default)]
+    timestamp_ms: u64,
+    #[serde(default)]
+    timestamp_text: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ProbeMode {
-    Partial,
-    Full,
+struct ProbePlan {
+    samples: usize,
+    strict: bool,
+    label: &'static str,
 }
 
-impl ProbeMode {
-    fn samples(self) -> usize {
-        match self {
-            Self::Partial => 1,
-            Self::Full => 3,
+impl ProbePlan {
+    fn partial(samples: usize) -> Self {
+        Self {
+            samples: samples.clamp(1, 3),
+            strict: false,
+            label: "partial",
         }
     }
 
-    fn label(self) -> &'static str {
-        match self {
-            Self::Partial => "partial",
-            Self::Full => "full",
+    fn full() -> Self {
+        Self {
+            samples: 3,
+            strict: true,
+            label: "full",
         }
     }
+
+    fn auto(samples: usize) -> Self {
+        Self {
+            samples: samples.clamp(1, 3),
+            strict: samples >= 3,
+            label: "auto",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+enum MismatchAction {
+    #[serde(rename = "notify")]
+    Notify,
+    #[serde(rename = "fork_continue_todo")]
+    ForkContinueTodo,
+}
+
+impl Default for MismatchAction {
+    fn default() -> Self {
+        Self::Notify
+    }
+}
+
+impl MismatchAction {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Notify => "notify",
+            Self::ForkContinueTodo => "fork + continue + abort original (TODO)",
+        }
+    }
+
+    fn next(self) -> Self {
+        match self {
+            Self::Notify => Self::ForkContinueTodo,
+            Self::ForkContinueTodo => Self::Notify,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct AppConfig {
+    #[serde(default = "default_partial_samples")]
+    partial_samples: usize,
+    #[serde(default = "default_auto_samples")]
+    auto_samples: usize,
+    #[serde(default = "default_auto_interval_secs")]
+    auto_interval_secs: u64,
+    #[serde(default)]
+    mismatch_action: MismatchAction,
+    #[serde(default)]
+    resident: bool,
+    #[serde(default)]
+    monitored_thread_ids: Vec<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self {
+            partial_samples: default_partial_samples(),
+            auto_samples: default_auto_samples(),
+            auto_interval_secs: default_auto_interval_secs(),
+            mismatch_action: MismatchAction::Notify,
+            resident: false,
+            monitored_thread_ids: Vec::new(),
+        }
+    }
+}
+
+fn default_partial_samples() -> usize {
+    1
+}
+
+fn default_auto_samples() -> usize {
+    1
+}
+
+fn default_auto_interval_secs() -> u64 {
+    900
+}
+
+fn config_path() -> PathBuf {
+    expand_home("~/.codex/codex-fingerprint/config.json".into())
+}
+
+fn load_config() -> AppConfig {
+    fs::read_to_string(config_path())
+        .ok()
+        .and_then(|text| serde_json::from_str(&text).ok())
+        .unwrap_or_default()
+}
+
+fn save_config(config: &AppConfig) -> Result<()> {
+    let path = config_path();
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    fs::write(path, serde_json::to_vec_pretty(config)?)?;
+    Ok(())
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -200,6 +302,7 @@ struct App {
     socket: PathBuf,
     session_limit: usize,
     explicit_thread: Option<String>,
+    config: AppConfig,
     interval: Duration,
     history_path: PathBuf,
     threads: Vec<ThreadInfo>,
@@ -207,6 +310,7 @@ struct App {
     parent: Option<ThreadInfo>,
     last_probe: Option<ProbeRecord>,
     recent_probe: Option<ProbeRecord>,
+    probe_history: HashMap<String, ProbeRecord>,
     preview_thread_id: Option<String>,
     preview_messages: Vec<PreviewMessage>,
     preview_loading: bool,
@@ -221,9 +325,12 @@ struct App {
     progress_message: String,
     progress_started: Option<Instant>,
     spinner: usize,
-    probe_mode: ProbeMode,
+    probe_plan: ProbePlan,
     auto_probe: bool,
     next_probe: Option<Instant>,
+    auto_cursor: usize,
+    config_open: bool,
+    quit_prompt: bool,
     tx: Sender<UiEvent>,
     rx: Receiver<UiEvent>,
 }
@@ -231,17 +338,27 @@ struct App {
 impl App {
     fn new(args: Args) -> Self {
         let (tx, rx) = mpsc::channel();
+        let mut config = load_config();
+        config.partial_samples = config.partial_samples.clamp(1, 3);
+        config.auto_samples = config.auto_samples.clamp(1, 3);
+        if let Some(interval_secs) = args.interval_secs {
+            config.auto_interval_secs = interval_secs.max(1);
+        }
+        let interval = Duration::from_secs(config.auto_interval_secs.max(1));
+        let history_path = expand_home("~/.codex/codex-fingerprint/probes.jsonl".into());
         Self {
             socket: expand_home(args.socket),
             session_limit: args.session_limit,
             explicit_thread: args.thread,
-            interval: Duration::from_secs(args.interval_secs.max(1)),
-            history_path: expand_home("~/.codex/codex-fingerprint/probes.jsonl".into()),
+            config: config.clone(),
+            interval,
+            history_path: history_path.clone(),
             threads: Vec::new(),
             selected_row: 0,
             parent: None,
             last_probe: None,
             recent_probe: None,
+            probe_history: load_probe_history(&history_path),
             preview_thread_id: None,
             preview_messages: Vec::new(),
             preview_loading: false,
@@ -256,9 +373,12 @@ impl App {
             progress_message: String::new(),
             progress_started: None,
             spinner: 0,
-            probe_mode: ProbeMode::Partial,
-            auto_probe: false,
-            next_probe: None,
+            probe_plan: ProbePlan::partial(config.partial_samples),
+            auto_probe: config.resident,
+            next_probe: config.resident.then(Instant::now),
+            auto_cursor: 0,
+            config_open: false,
+            quit_prompt: false,
             tx,
             rx,
         }
@@ -281,7 +401,7 @@ impl App {
         });
     }
 
-    fn start_probe(&mut self, mode: ProbeMode) {
+    fn start_probe(&mut self, plan: ProbePlan) {
         let Some(parent) = self.parent.clone() else {
             self.status = "Select a parent session first".into();
             return;
@@ -289,36 +409,37 @@ impl App {
         if self.busy {
             return;
         }
-        self.probe_mode = mode;
+        self.probe_plan = plan;
         self.busy = true;
         self.stage = ProbeStage::Preparing;
         self.progress_current = 0;
-        self.progress_total = mode.samples();
+        self.progress_total = plan.samples;
         self.progress_numbers = 0;
         self.progress_output_chars = 0;
         self.progress_stream.clear();
-        self.progress_message = format!("preparing {} probe", mode.label());
+        self.progress_message = format!("preparing {} probe", plan.label);
         self.progress_started = Some(Instant::now());
-        self.status = format!("{} probe · {}", mode.label(), short_id(&parent.id));
+        self.status = format!("{} probe · {}", plan.label, short_id(&parent.id));
         let socket = self.socket.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = run_probe(&socket, &parent, mode, &tx).map_err(|e| format!("{e:#}"));
+            let result = run_probe(&socket, &parent, plan, &tx).map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiEvent::Probe(result));
         });
     }
 
     fn toggle_auto_probe(&mut self) {
-        if self.parent.is_none() {
-            self.status = "Select a parent session first".into();
+        if self.config.monitored_thread_ids.is_empty() {
+            self.status = "Press m on a session to add it to Monitoring first".into();
             return;
         }
         self.auto_probe = !self.auto_probe;
         self.next_probe = self.auto_probe.then(Instant::now);
         self.status = if self.auto_probe {
             format!(
-                "Automatic probes enabled every {} seconds",
-                self.interval.as_secs()
+                "Automatic probes enabled for {} sessions every {} seconds",
+                self.config.monitored_thread_ids.len(),
+                self.config.auto_interval_secs
             )
         } else {
             "Automatic probes disabled".into()
@@ -328,13 +449,30 @@ impl App {
     fn maybe_start_auto_probe(&mut self) {
         if self.auto_probe
             && !self.busy
-            && self.parent.is_some()
+            && !self.config.monitored_thread_ids.is_empty()
             && self
                 .next_probe
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
-            self.next_probe = Some(Instant::now() + self.interval);
-            self.start_probe(self.probe_mode);
+            let ids = &self.config.monitored_thread_ids;
+            let thread_id = ids[self.auto_cursor % ids.len()].clone();
+            self.auto_cursor = self.auto_cursor.wrapping_add(1);
+            if let Some(thread) = self
+                .threads
+                .iter()
+                .find(|thread| thread.id == thread_id)
+                .cloned()
+            {
+                self.parent = Some(thread);
+                self.next_probe = Some(Instant::now() + self.interval);
+                self.start_probe(ProbePlan::auto(self.config.auto_samples));
+            } else {
+                self.next_probe = Some(Instant::now() + self.interval);
+                self.status = format!(
+                    "Monitoring session {} is not in the current session list",
+                    short_id(&thread_id)
+                );
+            }
         }
     }
 
@@ -343,7 +481,61 @@ impl App {
     }
 
     fn session_rows(&self) -> Vec<SessionRow> {
-        build_session_rows(&self.threads)
+        build_session_rows(&self.threads, &self.config.monitored_thread_ids)
+    }
+
+    fn monitoring_threads(&self) -> Vec<ThreadInfo> {
+        self.config
+            .monitored_thread_ids
+            .iter()
+            .map(|id| {
+                self.threads
+                    .iter()
+                    .find(|thread| &thread.id == id)
+                    .cloned()
+                    .unwrap_or_else(|| ThreadInfo {
+                        id: id.clone(),
+                        preview: "not loaded".into(),
+                        name: Some("Monitoring session".into()),
+                        model: None,
+                        path: None,
+                        parent_thread_id: None,
+                        forked_from_id: None,
+                        attached_to_thread_id: None,
+                        ephemeral: false,
+                    })
+            })
+            .collect()
+    }
+
+    fn toggle_monitoring(&mut self) {
+        let Some(thread) = self.selected_thread().cloned() else {
+            return;
+        };
+        if let Some(index) = self
+            .config
+            .monitored_thread_ids
+            .iter()
+            .position(|id| id == &thread.id)
+        {
+            self.config.monitored_thread_ids.remove(index);
+            self.status = format!("Removed {} from Monitoring", short_id(&thread.id));
+        } else {
+            self.config.monitored_thread_ids.push(thread.id.clone());
+            self.status = format!("Added {} to Monitoring", short_id(&thread.id));
+        }
+        let _ = save_config(&self.config);
+        self.selected_row = self
+            .selected_row
+            .min(self.session_rows().len().saturating_sub(1));
+    }
+
+    fn save_config_status(&mut self) {
+        self.interval = Duration::from_secs(self.config.auto_interval_secs.max(1));
+        match save_config(&self.config) {
+            Ok(()) => self.status = "Configuration saved".into(),
+            Err(error) => self.status = format!("Configuration save failed: {error:#}"),
+        }
     }
 
     fn selected_thread(&self) -> Option<&ThreadInfo> {
@@ -468,8 +660,13 @@ impl App {
                             self.stage = ProbeStage::Completed;
                             self.status = format!("Probe completed: {}", record.status);
                             let _ = persist_probe(&self.history_path, &record);
+                            self.probe_history
+                                .insert(record.parent_thread_id.clone(), record.clone());
                             self.last_probe = Some(record.clone());
                             self.recent_probe = Some(record);
+                            if self.auto_probe && !self.probe_matches_expected() {
+                                self.handle_auto_mismatch();
+                            }
                         }
                         Err(error) => {
                             self.stage = ProbeStage::Failed;
@@ -487,6 +684,53 @@ impl App {
             self.status = format!("Parent selected: {}", short_id(&thread.id));
         }
     }
+
+    fn probe_matches_expected(&self) -> bool {
+        let Some(parent) = &self.parent else {
+            return true;
+        };
+        let Some(record) = &self.last_probe else {
+            return true;
+        };
+        let Some(analysis) = &record.analysis else {
+            return false;
+        };
+        let expected = parent
+            .model
+            .as_deref()
+            .unwrap_or_default()
+            .to_ascii_lowercase();
+        analysis
+            .prediction_name
+            .to_ascii_lowercase()
+            .contains(&expected)
+            || expected.contains(&analysis.prediction_name.to_ascii_lowercase())
+    }
+
+    fn handle_auto_mismatch(&mut self) {
+        let detail = self
+            .last_probe
+            .as_ref()
+            .and_then(|record| record.analysis.as_ref())
+            .map(|analysis| analysis.prediction_name.as_str())
+            .unwrap_or("unscored");
+        match self.config.mismatch_action {
+            MismatchAction::Notify => {
+                notify_mismatch(&format!("Fingerprint mismatch detected: {detail}"));
+                self.status = format!("AUTO MISMATCH · notified · {detail}");
+            }
+            MismatchAction::ForkContinueTodo => {
+                notify_mismatch(&format!("AUTO MISMATCH · fork continue TODO · {detail}"));
+                self.status = format!("AUTO MISMATCH · fork continue TODO · {detail}");
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ExitMode {
+    Close,
+    Background,
 }
 
 fn main() -> Result<()> {
@@ -505,10 +749,22 @@ fn main() -> Result<()> {
     disable_raw_mode()?;
     execute!(terminal.backend_mut(), LeaveAlternateScreen)?;
     terminal.show_cursor()?;
-    result
+    let exit_mode = result?;
+    app.config.resident = exit_mode == ExitMode::Background;
+    save_config(&app.config)?;
+    if exit_mode == ExitMode::Background {
+        eprintln!(
+            "Codex Fingerprint TUI is resident in the background. Monitored sessions remain active."
+        );
+        run_background(&mut app)?;
+    }
+    Ok(())
 }
 
-fn run_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
+fn run_tui(
+    terminal: &mut Terminal<CrosstermBackend<io::Stdout>>,
+    app: &mut App,
+) -> Result<ExitMode> {
     loop {
         app.spinner_tick();
         app.poll_events();
@@ -521,8 +777,23 @@ fn run_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                 if key.kind != KeyEventKind::Press {
                     continue;
                 }
+                if app.config_open {
+                    if handle_config_key(app, key.code) {
+                        continue;
+                    }
+                }
+                if app.quit_prompt {
+                    match key.code {
+                        KeyCode::Char('b') => return Ok(ExitMode::Background),
+                        KeyCode::Char('x') => return Ok(ExitMode::Close),
+                        KeyCode::Esc => app.quit_prompt = false,
+                        _ => {}
+                    }
+                    continue;
+                }
                 match key.code {
-                    KeyCode::Char('q') | KeyCode::Esc => break,
+                    KeyCode::Char('q') => app.quit_prompt = true,
+                    KeyCode::Esc => app.config_open = false,
                     KeyCode::Down | KeyCode::Char('j') => {
                         app.move_selection(1);
                     }
@@ -531,15 +802,28 @@ fn run_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                     }
                     KeyCode::Enter => app.select_parent(),
                     KeyCode::Char('r') => app.start_reload(),
-                    KeyCode::Char('p') => app.start_probe(ProbeMode::Partial),
-                    KeyCode::Char('P') => app.start_probe(ProbeMode::Full),
+                    KeyCode::Char('p') => {
+                        app.start_probe(ProbePlan::partial(app.config.partial_samples))
+                    }
+                    KeyCode::Char('P') => app.start_probe(ProbePlan::full()),
                     KeyCode::Char('a') => app.toggle_auto_probe(),
+                    KeyCode::Char('m') => app.toggle_monitoring(),
+                    KeyCode::Char('c') => app.config_open = true,
                     _ => {}
                 }
             }
         }
     }
-    Ok(())
+}
+
+fn run_background(app: &mut App) -> Result<()> {
+    app.auto_probe = true;
+    app.next_probe = Some(Instant::now());
+    loop {
+        app.poll_events();
+        app.maybe_start_auto_probe();
+        thread::sleep(Duration::from_millis(200));
+    }
 }
 
 fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
@@ -628,6 +912,51 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(areas[1]);
 
+    let left = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
+        .split(body[0]);
+
+    let monitoring_threads = app.monitoring_threads();
+    let monitoring_items = monitoring_threads
+        .iter()
+        .map(|thread| {
+            let title = thread
+                .name
+                .as_deref()
+                .or_else(|| (!thread.preview.is_empty()).then_some(thread.preview.as_str()))
+                .unwrap_or("untitled");
+            ListItem::new(vec![
+                Line::from(Span::styled(
+                    truncate(title, 22),
+                    Style::default()
+                        .fg(Color::Green)
+                        .add_modifier(Modifier::BOLD),
+                )),
+                Line::from(vec![
+                    Span::styled(short_id(&thread.id), Style::default().fg(Color::DarkGray)),
+                    Span::raw(" "),
+                    Span::styled(
+                        thread.model.as_deref().unwrap_or("unknown"),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]),
+            ])
+        })
+        .collect::<Vec<_>>();
+    let monitoring = List::new(monitoring_items)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
+                .title(format!(
+                    " Monitoring · {} ",
+                    app.config.monitored_thread_ids.len()
+                )),
+        )
+        .highlight_style(Style::default().bg(Color::Rgb(25, 75, 55)).fg(Color::White));
+    frame.render_widget(monitoring, left[0]);
+
     let rows = app.session_rows();
     let items = rows
         .iter()
@@ -654,6 +983,29 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             } else {
                 "root"
             };
+            let probe = app.probe_history.get(&thread.id);
+            let expected_model = thread.model.as_deref().unwrap_or("unknown");
+            let detected_model = probe
+                .and_then(|record| record.analysis.as_ref())
+                .map(|analysis| analysis.prediction_name.as_str())
+                .unwrap_or("no probe");
+            let match_color = probe
+                .and_then(|record| record.analysis.as_ref())
+                .map(|analysis| {
+                    if analysis
+                        .prediction_name
+                        .to_ascii_lowercase()
+                        .contains(&expected_model.to_ascii_lowercase())
+                    {
+                        Color::Green
+                    } else {
+                        Color::Red
+                    }
+                })
+                .unwrap_or(Color::DarkGray);
+            let probe_time = probe
+                .map(|record| relative_time(record.timestamp_ms))
+                .unwrap_or_else(|| "never".into());
             ListItem::new(vec![
                 Line::from(vec![
                     Span::styled(tree_prefix, Style::default().fg(Color::DarkGray)),
@@ -670,9 +1022,17 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     Span::raw("  "),
                     Span::styled(branch, Style::default().fg(Color::Rgb(130, 145, 175))),
                     Span::raw("  "),
+                    Span::styled(expected_model, Style::default().fg(Color::Gray)),
+                ]),
+                Line::from(vec![
+                    Span::raw("  "),
                     Span::styled(
-                        thread.model.as_deref().unwrap_or("unknown"),
-                        Style::default().fg(Color::Gray),
+                        format!("{} | {}", expected_model, detected_model),
+                        Style::default().fg(match_color),
+                    ),
+                    Span::styled(
+                        format!(" [{}]", probe_time),
+                        Style::default().fg(Color::DarkGray),
                     ),
                 ]),
             ])
@@ -692,7 +1052,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         )
         .highlight_style(Style::default().bg(Color::Rgb(25, 55, 95)).fg(Color::White))
         .highlight_symbol("▸ ");
-    frame.render_stateful_widget(list, body[0], &mut state);
+    frame.render_stateful_widget(list, left[1], &mut state);
 
     let right = Layout::default()
         .direction(Direction::Vertical)
@@ -781,10 +1141,170 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         footer[0],
     );
     frame.render_widget(
-        Paragraph::new("↑↓ move · Enter parent · p partial · P full · a auto · r reload · q quit")
-            .alignment(Alignment::Right)
-            .style(Style::default().fg(Color::DarkGray)),
+        Paragraph::new(
+            "↑↓ move · Enter parent · m monitor · p/P probe · a auto · c config · q quit",
+        )
+        .alignment(Alignment::Right)
+        .style(Style::default().fg(Color::DarkGray)),
         footer[1],
+    );
+
+    if app.config_open {
+        draw_config_overlay(frame, app);
+    }
+    if app.quit_prompt {
+        draw_quit_overlay(frame, app);
+    }
+}
+
+fn handle_config_key(app: &mut App, key: KeyCode) -> bool {
+    match key {
+        KeyCode::Esc | KeyCode::Char('c') => app.config_open = false,
+        KeyCode::Char('q') => {
+            app.config_open = false;
+            app.quit_prompt = true;
+        }
+        KeyCode::Char('[') => {
+            app.config.partial_samples = app.config.partial_samples.saturating_sub(1).max(1);
+            app.probe_plan = ProbePlan::partial(app.config.partial_samples);
+            app.save_config_status();
+        }
+        KeyCode::Char(']') => {
+            app.config.partial_samples = (app.config.partial_samples + 1).min(3);
+            app.probe_plan = ProbePlan::partial(app.config.partial_samples);
+            app.save_config_status();
+        }
+        KeyCode::Char('-') => {
+            app.config.auto_samples = app.config.auto_samples.saturating_sub(1).max(1);
+            app.save_config_status();
+        }
+        KeyCode::Char('=') | KeyCode::Char('+') => {
+            app.config.auto_samples = (app.config.auto_samples + 1).min(3);
+            app.save_config_status();
+        }
+        KeyCode::Char(',') => {
+            app.config.auto_interval_secs =
+                app.config.auto_interval_secs.saturating_sub(60).max(60);
+            app.save_config_status();
+        }
+        KeyCode::Char('.') => {
+            app.config.auto_interval_secs = (app.config.auto_interval_secs + 60).min(86_400);
+            app.save_config_status();
+        }
+        KeyCode::Char('n') => {
+            app.config.mismatch_action = app.config.mismatch_action.next();
+            app.save_config_status();
+        }
+        KeyCode::Char('s') => app.save_config_status(),
+        _ => {}
+    }
+    true
+}
+
+fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
+    let vertical = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Percentage((100 - percent_y) / 2),
+            Constraint::Percentage(percent_y),
+            Constraint::Percentage((100 - percent_y) / 2),
+        ])
+        .split(area);
+    Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([
+            Constraint::Percentage((100 - percent_x) / 2),
+            Constraint::Percentage(percent_x),
+            Constraint::Percentage((100 - percent_x) / 2),
+        ])
+        .split(vertical[1])[1]
+}
+
+fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
+    let area = centered_rect(72, 68, frame.area());
+    frame.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Probe settings",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from(""),
+        Line::from(format!(
+            "partial samples     {}     [ / ]",
+            app.config.partial_samples
+        )),
+        Line::from(format!(
+            "auto samples        {}     - / =",
+            app.config.auto_samples
+        )),
+        Line::from(format!(
+            "auto interval       {}s    , / .",
+            app.config.auto_interval_secs
+        )),
+        Line::from(format!(
+            "mismatch action     {}     n",
+            app.config.mismatch_action.label()
+        )),
+        Line::from(format!(
+            "resident state      {}",
+            if app.config.resident { "on" } else { "off" }
+        )),
+        Line::from(format!(
+            "monitoring sessions  {}",
+            app.config.monitored_thread_ids.len()
+        )),
+        Line::from(""),
+        Line::from(Span::styled(
+            "fork + continue + abort original is TODO and disabled",
+            Style::default().fg(Color::Yellow),
+        )),
+        Line::from("s save · c/Esc close"),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Magenta))
+                    .title(" Config "),
+            )
+            .style(Style::default().bg(Color::Rgb(17, 22, 35)))
+            .wrap(Wrap { trim: true }),
+        area,
+    );
+}
+
+fn draw_quit_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
+    let area = centered_rect(60, 32, frame.area());
+    frame.render_widget(Clear, area);
+    let lines = vec![
+        Line::from(Span::styled(
+            "Keep monitor resident?",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+        )),
+        Line::from("b  keep running in background and restore state next time"),
+        Line::from("x  close monitor and disable resident mode"),
+        Line::from("Esc  cancel"),
+        Line::from(format!(
+            "{} monitored sessions",
+            app.config.monitored_thread_ids.len()
+        )),
+    ];
+    frame.render_widget(
+        Paragraph::new(lines)
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .border_style(Style::default().fg(Color::Yellow))
+                    .title(" Exit "),
+            )
+            .style(Style::default().bg(Color::Rgb(17, 22, 35)))
+            .wrap(Wrap { trim: true }),
+        area,
     );
 }
 
@@ -925,6 +1445,18 @@ fn render_result_lines(record: Option<&ProbeRecord>, spinner: usize) -> Vec<Line
             Style::default().fg(Color::Gray),
         ),
     ])];
+    lines.push(Line::from(Span::styled(
+        format!(
+            "latest · {} · {}",
+            if record.timestamp_text.is_empty() {
+                "unknown time"
+            } else {
+                record.timestamp_text.as_str()
+            },
+            relative_time(record.timestamp_ms)
+        ),
+        Style::default().fg(Color::DarkGray),
+    )));
     if let Some(analysis) = analysis {
         let max_score = analysis
             .results
@@ -991,6 +1523,56 @@ fn truncate(value: &str, max_chars: usize) -> String {
     output
 }
 
+fn current_timestamp_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64
+}
+
+fn timestamp_text(timestamp_ms: u64) -> String {
+    let seconds = (timestamp_ms / 1000).to_string();
+    Command::new("date")
+        .args(["-r", &seconds, "+%Y-%m-%d %H:%M:%S %Z"])
+        .output()
+        .ok()
+        .filter(|output| output.status.success())
+        .map(|output| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| format!("{} ms since epoch", timestamp_ms))
+}
+
+fn relative_time(timestamp_ms: u64) -> String {
+    if timestamp_ms == 0 {
+        return "never".into();
+    }
+    let now = current_timestamp_ms();
+    let seconds = now.saturating_sub(timestamp_ms) / 1000;
+    if seconds < 60 {
+        format!("{}s ago", seconds)
+    } else if seconds < 3600 {
+        format!("{}m ago", seconds / 60)
+    } else if seconds < 86400 {
+        format!("{}h{}m ago", seconds / 3600, (seconds % 3600) / 60)
+    } else {
+        format!("{}d{}h ago", seconds / 86400, (seconds % 86400) / 3600)
+    }
+}
+
+fn notify_mismatch(message: &str) {
+    print!("\x07");
+    let escaped = message.replace('"', "\\\"");
+    let _ = Command::new("osascript")
+        .args([
+            "-e",
+            &format!(
+                "display notification \"{}\" with title \"Codex Fingerprint\"",
+                escaped
+            ),
+        ])
+        .spawn();
+}
+
 fn thread_parent_id(thread: &ThreadInfo) -> Option<&str> {
     thread
         .parent_thread_id
@@ -999,14 +1581,19 @@ fn thread_parent_id(thread: &ThreadInfo) -> Option<&str> {
         .or(thread.attached_to_thread_id.as_deref())
 }
 
-fn build_session_rows(threads: &[ThreadInfo]) -> Vec<SessionRow> {
+fn build_session_rows(threads: &[ThreadInfo], hidden_ids: &[String]) -> Vec<SessionRow> {
+    let hidden = hidden_ids.iter().collect::<HashSet<_>>();
     let ids = threads
         .iter()
         .enumerate()
+        .filter(|(_, thread)| !hidden.contains(&thread.id))
         .map(|(index, thread)| (thread.id.as_str(), index))
         .collect::<HashMap<_, _>>();
     let mut children: HashMap<String, Vec<usize>> = HashMap::new();
     for (index, thread) in threads.iter().enumerate() {
+        if hidden.contains(&thread.id) {
+            continue;
+        }
         if let Some(parent) = thread_parent_id(thread) {
             if ids.contains_key(parent) {
                 children.entry(parent.to_owned()).or_default().push(index);
@@ -1016,6 +1603,9 @@ fn build_session_rows(threads: &[ThreadInfo]) -> Vec<SessionRow> {
     let mut rows = Vec::with_capacity(threads.len());
     let mut visited = HashSet::new();
     for (index, thread) in threads.iter().enumerate() {
+        if hidden.contains(&thread.id) {
+            continue;
+        }
         let parent_is_visible =
             thread_parent_id(thread).is_some_and(|parent| ids.contains_key(parent));
         if !parent_is_visible {
@@ -1031,6 +1621,9 @@ fn build_session_rows(threads: &[ThreadInfo]) -> Vec<SessionRow> {
         }
     }
     for index in 0..threads.len() {
+        if hidden.contains(&threads[index].id) {
+            continue;
+        }
         if !visited.contains(&index) {
             append_session_rows_recursive(
                 index,
@@ -1170,6 +1763,21 @@ fn latest_probe_for(path: &PathBuf, thread_id: &str) -> Result<Option<ProbeRecor
     Ok(latest)
 }
 
+fn load_probe_history(path: &PathBuf) -> HashMap<String, ProbeRecord> {
+    let mut history = HashMap::new();
+    if !path.is_file() {
+        return history;
+    }
+    if let Ok(file) = fs::File::open(path) {
+        for line in BufReader::new(file).lines().flatten() {
+            if let Ok(record) = serde_json::from_str::<ProbeRecord>(&line) {
+                history.insert(record.parent_thread_id.clone(), record);
+            }
+        }
+    }
+    history
+}
+
 fn persist_probe(path: &PathBuf, record: &ProbeRecord) -> Result<()> {
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
@@ -1276,7 +1884,7 @@ fn load_threads(socket_path: &PathBuf, limit: usize) -> Result<Vec<ThreadInfo>> 
 fn run_probe(
     _socket_path: &PathBuf,
     parent: &ThreadInfo,
-    mode: ProbeMode,
+    plan: ProbePlan,
     tx: &Sender<UiEvent>,
 ) -> Result<ProbeRecord> {
     let started = Instant::now();
@@ -1284,7 +1892,7 @@ fn run_probe(
         tx,
         ProbeStage::Preparing,
         0,
-        mode.samples(),
+        plan.samples,
         0,
         0,
         "",
@@ -1298,7 +1906,7 @@ fn run_probe(
         tx,
         ProbeStage::Compacting,
         0,
-        mode.samples(),
+        plan.samples,
         0,
         0,
         "",
@@ -1315,7 +1923,7 @@ fn run_probe(
         }),
     )?;
 
-    let challenges = generate_challenges(mode.samples())?;
+    let challenges = generate_challenges(plan.samples)?;
     let mut fork_thread_ids = Vec::with_capacity(challenges.len());
     let mut probe_turn_ids = Vec::with_capacity(challenges.len());
     let mut outputs = Vec::with_capacity(challenges.len());
@@ -1401,10 +2009,9 @@ fn run_probe(
             expected_count: challenge.expected_count,
         })
         .collect::<Vec<_>>();
-    let analysis = detector
-        .analyze(&analysis_outputs, mode == ProbeMode::Full)
-        .ok();
+    let analysis = detector.analyze(&analysis_outputs, plan.strict).ok();
 
+    let completed_at = current_timestamp_ms();
     Ok(ProbeRecord {
         parent_thread_id: parent.id.clone(),
         fork_thread_id: fork_thread_ids.first().cloned().unwrap_or_default(),
@@ -1422,7 +2029,7 @@ fn run_probe(
         duration_ms: started.elapsed().as_millis(),
         canary: canaries.first().cloned().unwrap_or_default(),
         output: outputs.join("\n--- sample ---\n"),
-        probe_mode: mode.label().into(),
+        probe_mode: plan.label.into(),
         sample_count: outputs.len(),
         fork_thread_ids,
         probe_turn_ids,
@@ -1430,6 +2037,8 @@ fn run_probe(
         outputs,
         analysis,
         status: "completed".into(),
+        timestamp_ms: completed_at,
+        timestamp_text: timestamp_text(completed_at),
     })
 }
 
