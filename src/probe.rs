@@ -22,7 +22,7 @@ pub(crate) fn run_probe(
     plan: ProbePlan,
     tx: &Sender<UiEvent>,
 ) -> Result<ProbeRecord> {
-    if is_astra63_model(parent.model.as_deref()) {
+    if plan.astra_audio && is_astra63_model(parent.model.as_deref()) {
         run_audio_probe(socket_path, parent, plan, tx)
     } else {
         run_numeric_probe(socket_path, parent, plan, tx)

@@ -170,6 +170,7 @@ impl App {
             self.status = format!("Probe already running for {}", short_id(&parent.id));
             return;
         }
+        let plan = plan.with_astra_audio(self.config.astra_audio_probe);
         let parent_thread_id = parent.id.clone();
         self.active_probe_ids.insert(parent_thread_id.clone());
         self.probe_plan = plan;

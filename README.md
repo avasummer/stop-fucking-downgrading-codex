@@ -8,6 +8,8 @@ The monitor uses Codex app-server thread/fork with experimentalPredictionMode=tr
 
 For sessions whose model is `gpt-6.3-astra`, the probe uses the native `localAudio` input item. The JSON request contains `{"type":"localAudio","path":"..."}`, so the path is the app-server's local-file reference for native audio ingestion. It is not sent as ordinary prompt text. The local fixture defaults to `~/Downloads/test.mp3`, and `SFDC_AUDIO_FIXTURE` can override it. The prompt forbids tools and file inspection. A concrete audio description is recorded as `heard`. Audio refusals and unsupported-input responses are recorded as mismatches and still trigger the configured notification.
 
+The Config menu includes an Astra 6.3 audio validation switch. It is enabled by default. Disabling it makes Astra sessions use the numeric fingerprint probe.
+
 For Codex Desktop sessions, the monitor copies the persisted rollout into a temporary isolated CODEX_HOME, starts a private app-server, resumes that snapshot, and performs the prediction fork there. This avoids the Desktop stdio app-server writer lock while keeping the probe in strict prediction mode.
 
 Model fingerprint scoring uses the open-source lmfpd Rust SDK and its published reference bank.

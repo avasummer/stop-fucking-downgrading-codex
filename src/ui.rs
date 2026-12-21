@@ -405,7 +405,7 @@ pub(crate) fn handle_config_key(app: &mut App, key: KeyCode) -> bool {
             app.config_cursor = app.config_cursor.saturating_sub(1);
         }
         KeyCode::Down | KeyCode::Char('j') => {
-            app.config_cursor = (app.config_cursor + 1).min(4);
+            app.config_cursor = (app.config_cursor + 1).min(5);
         }
         KeyCode::Left => adjust_config_value(app, -1),
         KeyCode::Right | KeyCode::Enter => adjust_config_value(app, 1),
@@ -419,6 +419,11 @@ pub(crate) fn adjust_config_value(app: &mut App, direction: i64) {
     if app.config_cursor == 4 {
         app.status = "Test notification scheduled in 5 seconds".into();
         schedule_notify_test();
+        return;
+    }
+    if app.config_cursor == 5 {
+        app.config.astra_audio_probe = !app.config.astra_audio_probe;
+        app.save_config_status();
         return;
     }
     match app.config_cursor {
@@ -467,7 +472,7 @@ pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect 
 }
 
 pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
-    let area = centered_rect(72, 64, frame.area());
+    let area = centered_rect(72, 72, frame.area());
     frame.render_widget(Clear, area);
     let block = Block::default()
         .borders(Borders::ALL)
@@ -477,7 +482,7 @@ pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
     frame.render_widget(block, area);
     let sections = Layout::default()
         .direction(Direction::Vertical)
-        .constraints([Constraint::Min(9), Constraint::Length(6)])
+        .constraints([Constraint::Min(13), Constraint::Length(6)])
         .split(inner);
     let items = vec![
         ListItem::new(vec![
@@ -534,6 +539,19 @@ pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
             )),
             Line::from("Press Enter to notify after 5 seconds"),
         ]),
+        ListItem::new(vec![
+            Line::from(Span::styled(
+                "Astra 6.3 audio validation",
+                Style::default()
+                    .fg(Color::White)
+                    .add_modifier(Modifier::BOLD),
+            )),
+            Line::from(if app.config.astra_audio_probe {
+                "enabled · Astra uses native localAudio"
+            } else {
+                "disabled · Astra uses numeric fingerprinting"
+            }),
+        ]),
     ];
     let mut state = ListState::default();
     state.select(Some(app.config_cursor));
@@ -557,6 +575,7 @@ pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
             "mismatch resume opens a new session and uses the source session ID",
             Style::default().fg(Color::Yellow),
         )),
+        Line::from("Astra audio validation can be toggled independently."),
         Line::from("s save · c/Esc close · q exit prompt"),
     ])
     .wrap(Wrap { trim: true });

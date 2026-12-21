@@ -90,6 +90,7 @@ pub(crate) struct ProbePlan {
     pub(crate) samples: usize,
     pub(crate) strict: bool,
     pub(crate) label: &'static str,
+    pub(crate) astra_audio: bool,
 }
 
 impl ProbePlan {
@@ -98,6 +99,7 @@ impl ProbePlan {
             samples: samples.clamp(1, 3),
             strict: false,
             label: "partial",
+            astra_audio: true,
         }
     }
 
@@ -106,6 +108,7 @@ impl ProbePlan {
             samples: 3,
             strict: true,
             label: "full",
+            astra_audio: true,
         }
     }
 
@@ -114,6 +117,14 @@ impl ProbePlan {
             samples: samples.clamp(1, 3),
             strict: samples >= 3,
             label: "auto",
+            astra_audio: true,
+        }
+    }
+
+    pub(crate) fn with_astra_audio(self, enabled: bool) -> Self {
+        Self {
+            astra_audio: enabled,
+            ..self
         }
     }
 }
@@ -153,6 +164,8 @@ pub(crate) struct AppConfig {
     pub(crate) auto_interval_secs: u64,
     #[serde(default)]
     pub(crate) mismatch_action: MismatchAction,
+    #[serde(default = "default_astra_audio_probe")]
+    pub(crate) astra_audio_probe: bool,
     #[serde(default)]
     pub(crate) resident: bool,
     #[serde(default)]
@@ -166,6 +179,7 @@ impl Default for AppConfig {
             auto_samples: default_auto_samples(),
             auto_interval_secs: default_auto_interval_secs(),
             mismatch_action: MismatchAction::Notify,
+            astra_audio_probe: default_astra_audio_probe(),
             resident: false,
             monitored_thread_ids: Vec::new(),
         }
@@ -182,6 +196,10 @@ fn default_auto_samples() -> usize {
 
 fn default_auto_interval_secs() -> u64 {
     900
+}
+
+fn default_astra_audio_probe() -> bool {
+    true
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -278,12 +296,19 @@ pub(crate) enum UiEvent {
 
 #[cfg(test)]
 mod tests {
-    use super::{AppConfig, MismatchAction};
+    use super::{AppConfig, MismatchAction, ProbePlan};
 
     #[test]
     fn old_mismatch_action_config_is_still_accepted() {
         let config: AppConfig =
             serde_json::from_str(r#"{"mismatch_action":"fork_continue_todo"}"#).unwrap();
         assert_eq!(config.mismatch_action, MismatchAction::ResumeSession);
+    }
+
+    #[test]
+    fn astra_audio_validation_defaults_to_enabled_and_can_be_disabled() {
+        let config: AppConfig = serde_json::from_str("{}").unwrap();
+        assert!(config.astra_audio_probe);
+        assert!(!ProbePlan::partial(1).with_astra_audio(false).astra_audio);
     }
 }
