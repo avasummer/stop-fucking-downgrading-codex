@@ -30,6 +30,10 @@ use std::{
 };
 use tungstenite::{Message, WebSocket, protocol::Role};
 
+const PRODUCT_NAME: &str = "Stop Fucking Downgrading Codex";
+const PRODUCT_SHORT_NAME: &str = "SFDC";
+const PRODUCT_SLUG: &str = "stop-fucking-downgrading-codex";
+
 #[derive(Debug, Parser)]
 #[command(author, version, about)]
 struct Args {
@@ -204,11 +208,28 @@ fn default_auto_interval_secs() -> u64 {
 }
 
 fn config_path() -> PathBuf {
+    expand_home(format!("~/.codex/{PRODUCT_SLUG}/config.json"))
+}
+
+fn legacy_config_path() -> PathBuf {
     expand_home("~/.codex/codex-fingerprint/config.json".into())
+}
+
+fn history_path() -> PathBuf {
+    let current = expand_home(format!("~/.codex/{PRODUCT_SLUG}/probes.jsonl"));
+    let legacy = expand_home("~/.codex/codex-fingerprint/probes.jsonl".into());
+    if !current.exists() && legacy.is_file() {
+        if let Some(parent) = current.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::copy(&legacy, &current);
+    }
+    current
 }
 
 fn load_config() -> AppConfig {
     fs::read_to_string(config_path())
+        .or_else(|_| fs::read_to_string(legacy_config_path()))
         .ok()
         .and_then(|text| serde_json::from_str(&text).ok())
         .unwrap_or_default()
@@ -363,7 +384,7 @@ impl App {
         }
         let interval = Duration::from_secs(config.auto_interval_secs.max(1));
         let has_monitoring = !config.monitored_thread_ids.is_empty();
-        let history_path = expand_home("~/.codex/codex-fingerprint/probes.jsonl".into());
+        let history_path = history_path();
         Self {
             socket: expand_home(args.socket),
             session_limit: args.session_limit,
@@ -897,7 +918,7 @@ fn main() -> Result<()> {
     save_config(&app.config)?;
     if exit_mode == ExitMode::Background {
         eprintln!(
-            "stop-fucking-downgrading-codex is resident in the background. Monitored sessions remain active."
+            "{PRODUCT_NAME} is resident in the background. Monitored sessions remain active."
         );
         run_background(&mut app)?;
     }
@@ -981,7 +1002,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .borders(Borders::ALL)
         .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
         .title(Span::styled(
-            " Monitor ",
+            format!(" {PRODUCT_SHORT_NAME} Monitor "),
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1002,7 +1023,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .add_modifier(Modifier::BOLD);
     let monitor_line = Line::from(vec![
         Span::styled(
-            "CFP",
+            PRODUCT_SHORT_NAME,
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
@@ -1857,7 +1878,7 @@ fn relative_time(timestamp_ms: u64) -> String {
 
 fn notify_mismatch(message: &str) {
     print!(
-        "\x07\x1b]9;Codex Fingerprint: {}\x07",
+        "\x07\x1b]9;{PRODUCT_SHORT_NAME}: {}\x07",
         message.replace('\u{7}', "")
     );
     let _ = io::stdout().flush();
@@ -1866,7 +1887,7 @@ fn notify_mismatch(message: &str) {
         .args([
             "-e",
             &format!(
-                "display notification \"{}\" with title \"Codex Fingerprint\" subtitle \"Model fingerprint monitor\" sound name \"Glass\"",
+                "display notification \"{}\" with title \"{PRODUCT_SHORT_NAME}\" subtitle \"{PRODUCT_NAME}\" sound name \"Glass\"",
                 escaped
             ),
         ])
@@ -1910,7 +1931,7 @@ fn failed_probe_record(parent_thread_id: &str, probe_mode: &str) -> ProbeRecord 
 fn schedule_notify_test() {
     thread::spawn(|| {
         thread::sleep(Duration::from_secs(5));
-        notify_mismatch("Test notification from stop-fucking-downgrading-codex");
+        notify_mismatch(&format!("Test notification from {PRODUCT_NAME}"));
     });
 }
 
@@ -2222,7 +2243,7 @@ fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<()> {
         "initialize",
         json!({
             "clientInfo": {
-                "name": "stop-fucking-downgrading-codex",
+                "name": PRODUCT_SLUG,
                 "version": env!("CARGO_PKG_VERSION")
             },
             "capabilities": {
@@ -2603,7 +2624,7 @@ impl SnapshotServer {
         // macOS limits AF_UNIX socket paths to a short fixed length. The
         // default temp directory under /var/folders/... can consume most of
         // that budget before the socket name is appended.
-        let root = PathBuf::from(format!("/tmp/cfp-{stamp}"));
+        let root = PathBuf::from(format!("/tmp/sfdc-{stamp}"));
         let relative = source_rollout
             .strip_prefix(&sessions_root)
             .context("rollout is outside Codex sessions")?;

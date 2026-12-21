@@ -1,5 +1,7 @@
 # stop-fucking-downgrading-codex
 
+The project uses **SFDC** as its short name.
+
 A local TUI for checking whether a running Codex session still behaves like its expected model.
 
 The monitor uses Codex app-server thread/fork with experimentalPredictionMode=true and ephemeral=true, keeps the fork and turn/start on one WebSocket connection, and injects a canary prompt into the fork. The full inherited tool catalog is preserved.
@@ -22,7 +24,7 @@ Model fingerprint scoring uses the open-source lmfpd Rust SDK and its published 
 - q asks whether to keep a resident background monitor or close
 
 Sessions in Monitoring are probed automatically every 900 seconds by default. The interval can be changed with `--interval-secs` or from Config.
-Completed probes are appended to `~/.codex/codex-fingerprint/probes.jsonl`. Configuration is stored in `~/.codex/codex-fingerprint/config.json`. The TUI shows the latest session messages, probe ranking, confidence when available, sample count, number count, latest absolute and relative probe time, and live probe progress.
+Completed probes are appended to `~/.codex/stop-fucking-downgrading-codex/probes.jsonl`. Configuration is stored in `~/.codex/stop-fucking-downgrading-codex/config.json`. Existing data under `~/.codex/codex-fingerprint/` is migrated on first startup. The TUI shows the latest session messages, probe ranking, confidence when available, sample count, number count, latest absolute and relative probe time, and live probe progress.
 
 When the current thread is not visible near the top of the session list, pass it explicitly with `--thread THREAD_ID`.
 
