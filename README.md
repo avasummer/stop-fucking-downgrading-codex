@@ -12,6 +12,7 @@ Model fingerprint scoring uses the open-source lmfpd Rust SDK and its published 
 
 - j or down selects the next session
 - k or up selects the previous session
+- left/right switches between Monitoring and Sessions
 - Enter selects the parent session
 - p runs a partial one-sample fingerprint probe
 - P runs a full three-sample fingerprint probe with calibrated ranking

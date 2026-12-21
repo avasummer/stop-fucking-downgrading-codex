@@ -289,6 +289,12 @@ struct SessionRow {
     is_child: bool,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FocusPane {
+    Monitoring,
+    Sessions,
+}
+
 #[derive(Debug)]
 enum UiEvent {
     Threads(Result<Vec<ThreadInfo>, String>),
@@ -309,6 +315,8 @@ struct App {
     history_path: PathBuf,
     threads: Vec<ThreadInfo>,
     selected_row: usize,
+    monitoring_selected: usize,
+    focus_pane: FocusPane,
     parent: Option<ThreadInfo>,
     last_probe: Option<ProbeRecord>,
     recent_probe: Option<ProbeRecord>,
@@ -358,6 +366,8 @@ impl App {
             history_path: history_path.clone(),
             threads: Vec::new(),
             selected_row: 0,
+            monitoring_selected: 0,
+            focus_pane: FocusPane::Sessions,
             parent: None,
             last_probe: None,
             recent_probe: None,
@@ -515,6 +525,9 @@ impl App {
         self.selected_row = self
             .selected_row
             .min(self.session_rows().len().saturating_sub(1));
+        self.monitoring_selected = self
+            .monitoring_selected
+            .min(self.monitoring_threads().len().saturating_sub(1));
     }
 
     fn save_config_status(&mut self) {
@@ -526,21 +539,47 @@ impl App {
     }
 
     fn selected_thread(&self) -> Option<&ThreadInfo> {
-        self.session_rows()
-            .get(self.selected_row)
-            .and_then(|row| self.threads.get(row.thread_index))
+        match self.focus_pane {
+            FocusPane::Sessions => self
+                .session_rows()
+                .get(self.selected_row)
+                .and_then(|row| self.threads.get(row.thread_index)),
+            FocusPane::Monitoring => self
+                .config
+                .monitored_thread_ids
+                .get(self.monitoring_selected)
+                .and_then(|id| self.threads.iter().find(|thread| &thread.id == id)),
+        }
     }
 
     fn move_selection(&mut self, delta: isize) {
-        let row_count = self.session_rows().len();
+        let row_count = match self.focus_pane {
+            FocusPane::Sessions => self.session_rows().len(),
+            FocusPane::Monitoring => self.monitoring_threads().len(),
+        };
         if row_count == 0 {
-            self.selected_row = 0;
+            match self.focus_pane {
+                FocusPane::Sessions => self.selected_row = 0,
+                FocusPane::Monitoring => self.monitoring_selected = 0,
+            }
             return;
         }
-        let current = self.selected_row as isize;
-        self.selected_row = current
-            .saturating_add(delta)
-            .clamp(0, row_count.saturating_sub(1) as isize) as usize;
+        match self.focus_pane {
+            FocusPane::Sessions => {
+                let current = self.selected_row as isize;
+                self.selected_row = current
+                    .saturating_add(delta)
+                    .clamp(0, row_count.saturating_sub(1) as isize)
+                    as usize;
+            }
+            FocusPane::Monitoring => {
+                let current = self.monitoring_selected as isize;
+                self.monitoring_selected = current
+                    .saturating_add(delta)
+                    .clamp(0, row_count.saturating_sub(1) as isize)
+                    as usize;
+            }
+        }
     }
 
     fn ensure_preview(&mut self) {
@@ -650,8 +689,13 @@ impl App {
                             self.probe_history
                                 .insert(record.parent_thread_id.clone(), record.clone());
                             self.last_probe = Some(record.clone());
-                            self.recent_probe = Some(record);
-                            if self.auto_probe && !self.probe_matches_expected() {
+                            self.recent_probe = Some(record.clone());
+                            if self
+                                .config
+                                .monitored_thread_ids
+                                .contains(&record.parent_thread_id)
+                                && !self.probe_matches_expected()
+                            {
                                 self.handle_auto_mismatch();
                             }
                         }
@@ -787,6 +831,8 @@ fn run_tui(
                     KeyCode::Up | KeyCode::Char('k') => {
                         app.move_selection(-1);
                     }
+                    KeyCode::Left => app.focus_pane = FocusPane::Monitoring,
+                    KeyCode::Right => app.focus_pane = FocusPane::Sessions,
                     KeyCode::Enter => app.select_parent(),
                     KeyCode::Char('r') => app.start_reload(),
                     KeyCode::Char('p') => {
@@ -919,13 +965,18 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 .as_deref()
                 .or_else(|| (!thread.preview.is_empty()).then_some(thread.preview.as_str()))
                 .unwrap_or("untitled");
+            let (lamp, lamp_style, result_text) = thread_status(app, thread);
             ListItem::new(vec![
-                Line::from(Span::styled(
-                    truncate(title, 22),
-                    Style::default()
-                        .fg(Color::Green)
-                        .add_modifier(Modifier::BOLD),
-                )),
+                Line::from(vec![
+                    Span::styled(lamp, lamp_style),
+                    Span::raw(" "),
+                    Span::styled(
+                        truncate(title, 20),
+                        Style::default()
+                            .fg(Color::White)
+                            .add_modifier(Modifier::BOLD),
+                    ),
+                ]),
                 Line::from(vec![
                     Span::styled(short_id(&thread.id), Style::default().fg(Color::DarkGray)),
                     Span::raw(" "),
@@ -934,6 +985,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                         Style::default().fg(Color::Gray),
                     ),
                 ]),
+                Line::from(Span::styled(result_text, lamp_style)),
             ])
         })
         .collect::<Vec<_>>();
@@ -941,14 +993,24 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
+                .border_style(
+                    Style::default().fg(if app.focus_pane == FocusPane::Monitoring {
+                        Color::Green
+                    } else {
+                        Color::Rgb(55, 70, 100)
+                    }),
+                )
                 .title(format!(
                     " Monitoring · {} ",
                     app.config.monitored_thread_ids.len()
                 )),
         )
         .highlight_style(Style::default().bg(Color::Rgb(25, 75, 55)).fg(Color::White));
-    frame.render_widget(monitoring, left[0]);
+    let mut monitoring_state = ListState::default();
+    if app.focus_pane == FocusPane::Monitoring && !monitoring_threads.is_empty() {
+        monitoring_state.select(Some(app.monitoring_selected));
+    }
+    frame.render_stateful_widget(monitoring, left[0], &mut monitoring_state);
 
     let rows = app.session_rows();
     let items = rows
@@ -976,6 +1038,7 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             } else {
                 "root"
             };
+            let (lamp, lamp_style, _) = thread_status(app, thread);
             let probe = app.probe_history.get(&thread.id);
             let expected_model = thread.model.as_deref().unwrap_or("unknown");
             let detected_model = probe
@@ -1001,6 +1064,8 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 .unwrap_or_else(|| "never".into());
             ListItem::new(vec![
                 Line::from(vec![
+                    Span::styled(lamp, lamp_style),
+                    Span::raw(" "),
                     Span::styled(tree_prefix, Style::default().fg(Color::DarkGray)),
                     Span::styled(
                         title,
@@ -1033,14 +1098,20 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .collect::<Vec<_>>();
 
     let mut state = ListState::default();
-    if !rows.is_empty() {
+    if app.focus_pane == FocusPane::Sessions && !rows.is_empty() {
         state.select(Some(app.selected_row));
     }
     let list = List::new(items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
+                .border_style(
+                    Style::default().fg(if app.focus_pane == FocusPane::Sessions {
+                        Color::Cyan
+                    } else {
+                        Color::Rgb(55, 70, 100)
+                    }),
+                )
                 .title(format!(" Sessions · {} ", rows.len())),
         )
         .highlight_style(Style::default().bg(Color::Rgb(25, 55, 95)).fg(Color::White))
@@ -1123,9 +1194,9 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     frame.render_widget(result_block, right[1]);
 
     let keys = if frame.area().width < 110 {
-        "↑↓ move · Enter parent · m monitor · p/P probe · c config · q quit"
+        "← monitor · → sessions · ↑↓ move · Enter manage · m toggle · p/P probe · c config · q quit"
     } else {
-        "↑↓ move · Enter parent · m monitor · p partial · P full · c config · q quit"
+        "← monitor · → sessions · ↑↓ move · Enter manage · m toggle · p partial · P full · c config · q quit"
     };
     let footer_lines = vec![
         Line::from(vec![
@@ -1429,6 +1500,57 @@ fn model_logo(model: &str, frame: usize) -> &'static str {
     }
 }
 
+fn thread_status(app: &App, thread: &ThreadInfo) -> (&'static str, Style, String) {
+    if app.busy
+        && app
+            .parent
+            .as_ref()
+            .is_some_and(|parent| parent.id == thread.id)
+    {
+        return (
+            "●",
+            Style::default()
+                .fg(Color::Yellow)
+                .add_modifier(Modifier::BOLD),
+            app.stage.label().into(),
+        );
+    }
+    let Some(record) = app.probe_history.get(&thread.id) else {
+        return (
+            "○",
+            Style::default().fg(Color::DarkGray),
+            "no probe [never]".into(),
+        );
+    };
+    let expected = thread
+        .model
+        .as_deref()
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    let Some(analysis) = &record.analysis else {
+        return (
+            "●",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            format!("failed [{}]", relative_time(record.timestamp_ms)),
+        );
+    };
+    let detected = analysis.prediction_name.clone();
+    let matches = detected.to_ascii_lowercase().contains(&expected);
+    if matches {
+        (
+            "●",
+            Style::default().fg(Color::Green),
+            format!("{} [{}]", detected, relative_time(record.timestamp_ms)),
+        )
+    } else {
+        (
+            "●",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            format!("{} [{}]", detected, relative_time(record.timestamp_ms)),
+        )
+    }
+}
+
 fn render_result_lines(record: Option<&ProbeRecord>, spinner: usize) -> Vec<Line<'static>> {
     let Some(record) = record else {
         return vec![
@@ -1589,7 +1711,11 @@ fn relative_time(timestamp_ms: u64) -> String {
 }
 
 fn notify_mismatch(message: &str) {
-    print!("\x07");
+    print!(
+        "\x07\x1b]9;Codex Fingerprint: {}\x07",
+        message.replace('\u{7}', "")
+    );
+    let _ = io::stdout().flush();
     let escaped = message.replace('"', "\\\"");
     let _ = Command::new("osascript")
         .args([
