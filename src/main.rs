@@ -22,7 +22,7 @@ use std::{
     fs::OpenOptions,
     io::{self, BufRead, BufReader, Read, Write},
     os::unix::net::UnixStream,
-    path::PathBuf,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
@@ -137,18 +137,13 @@ impl ProbePlan {
     }
 }
 
-#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 enum MismatchAction {
     #[serde(rename = "notify")]
+    #[default]
     Notify,
     #[serde(rename = "fork_continue_todo")]
     ForkContinueTodo,
-}
-
-impl Default for MismatchAction {
-    fn default() -> Self {
-        Self::Notify
-    }
 }
 
 impl MismatchAction {
@@ -224,7 +219,12 @@ fn save_config(config: &AppConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    fs::write(path, serde_json::to_vec_pretty(config)?)?;
+    let temporary_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
+    fs::write(&temporary_path, serde_json::to_vec_pretty(config)?)?;
+    if let Err(error) = fs::rename(&temporary_path, &path) {
+        let _ = fs::remove_file(&temporary_path);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -456,27 +456,34 @@ impl App {
         if self.busy || self.config.monitored_thread_ids.is_empty() {
             return;
         }
-        if let Some(retry_id) = self.monitor_retry_thread_id.clone() {
-            if self
+        if let Some(retry_id) = self.monitor_retry_thread_id.clone()
+            && !self.config.monitored_thread_ids.contains(&retry_id)
+        {
+            self.monitor_retry_thread_id = None;
+            self.monitor_retry_due = None;
+            self.monitor_attempt = 0;
+            return;
+        }
+        if let Some(retry_id) = self.monitor_retry_thread_id.clone()
+            && self
                 .monitor_retry_due
                 .is_some_and(|deadline| Instant::now() >= deadline)
+        {
+            if let Some(thread) = self
+                .threads
+                .iter()
+                .find(|thread| thread.id == retry_id)
+                .cloned()
             {
-                if let Some(thread) = self
-                    .threads
-                    .iter()
-                    .find(|thread| thread.id == retry_id)
-                    .cloned()
-                {
-                    self.parent = Some(thread);
-                    self.monitor_retry_due = None;
-                    self.start_probe(ProbePlan::auto(self.config.auto_samples));
-                }
-                return;
+                self.parent = Some(thread);
+                self.monitor_retry_due = None;
+                self.start_probe(ProbePlan::auto(self.config.auto_samples));
             }
+            return;
         }
-        if !self
+        if self
             .next_probe
-            .is_some_and(|deadline| Instant::now() >= deadline)
+            .is_none_or(|deadline| Instant::now() < deadline)
         {
             return;
         }
@@ -536,20 +543,33 @@ impl App {
     }
 
     fn toggle_monitoring(&mut self) {
-        let Some(thread) = self.selected_thread().cloned() else {
+        let selected_id = match self.focus_pane {
+            FocusPane::Sessions => self.selected_thread().map(|thread| thread.id.clone()),
+            FocusPane::Monitoring => self
+                .config
+                .monitored_thread_ids
+                .get(self.monitoring_selected)
+                .cloned(),
+        };
+        let Some(selected_id) = selected_id else {
             return;
         };
         if let Some(index) = self
             .config
             .monitored_thread_ids
             .iter()
-            .position(|id| id == &thread.id)
+            .position(|id| id == &selected_id)
         {
             self.config.monitored_thread_ids.remove(index);
-            self.status = format!("Removed {} from Monitoring", short_id(&thread.id));
+            if self.monitor_retry_thread_id.as_deref() == Some(selected_id.as_str()) {
+                self.monitor_retry_thread_id = None;
+                self.monitor_retry_due = None;
+                self.monitor_attempt = 0;
+            }
+            self.status = format!("Removed {} from Monitoring", short_id(&selected_id));
         } else {
-            self.config.monitored_thread_ids.push(thread.id.clone());
-            self.status = format!("Added {} to Monitoring", short_id(&thread.id));
+            self.config.monitored_thread_ids.push(selected_id.clone());
+            self.status = format!("Added {} to Monitoring", short_id(&selected_id));
         }
         self.auto_probe = !self.config.monitored_thread_ids.is_empty();
         self.next_probe = self.auto_probe.then(Instant::now);
@@ -885,46 +905,44 @@ fn run_tui(
         app.maybe_start_auto_probe();
         terminal.draw(|frame| draw(frame, app))?;
 
-        if event::poll(Duration::from_millis(100))? {
-            if let Event::Key(key) = event::read()? {
-                if key.kind != KeyEventKind::Press {
-                    continue;
-                }
-                if app.config_open {
-                    if handle_config_key(app, key.code) {
-                        continue;
-                    }
-                }
-                if app.quit_prompt {
-                    match key.code {
-                        KeyCode::Char('b') => return Ok(ExitMode::Background),
-                        KeyCode::Char('x') => return Ok(ExitMode::Close),
-                        KeyCode::Esc => app.quit_prompt = false,
-                        _ => {}
-                    }
-                    continue;
-                }
+        if event::poll(Duration::from_millis(100))?
+            && let Event::Key(key) = event::read()?
+        {
+            if key.kind != KeyEventKind::Press {
+                continue;
+            }
+            if app.config_open && handle_config_key(app, key.code) {
+                continue;
+            }
+            if app.quit_prompt {
                 match key.code {
-                    KeyCode::Char('q') => app.quit_prompt = true,
-                    KeyCode::Esc => app.config_open = false,
-                    KeyCode::Down | KeyCode::Char('j') => {
-                        app.move_selection(1);
-                    }
-                    KeyCode::Up | KeyCode::Char('k') => {
-                        app.move_selection(-1);
-                    }
-                    KeyCode::Left => app.focus_pane = FocusPane::Monitoring,
-                    KeyCode::Right => app.focus_pane = FocusPane::Sessions,
-                    KeyCode::Enter => app.select_parent(),
-                    KeyCode::Char('r') => app.start_reload(),
-                    KeyCode::Char('p') => {
-                        app.start_probe(ProbePlan::partial(app.config.partial_samples))
-                    }
-                    KeyCode::Char('P') => app.start_probe(ProbePlan::full()),
-                    KeyCode::Char('m') => app.toggle_monitoring(),
-                    KeyCode::Char('c') => app.config_open = true,
+                    KeyCode::Char('b') => return Ok(ExitMode::Background),
+                    KeyCode::Char('x') => return Ok(ExitMode::Close),
+                    KeyCode::Esc => app.quit_prompt = false,
                     _ => {}
                 }
+                continue;
+            }
+            match key.code {
+                KeyCode::Char('q') => app.quit_prompt = true,
+                KeyCode::Esc => app.config_open = false,
+                KeyCode::Down | KeyCode::Char('j') => {
+                    app.move_selection(1);
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    app.move_selection(-1);
+                }
+                KeyCode::Left => app.focus_pane = FocusPane::Monitoring,
+                KeyCode::Right => app.focus_pane = FocusPane::Sessions,
+                KeyCode::Enter => app.select_parent(),
+                KeyCode::Char('r') => app.start_reload(),
+                KeyCode::Char('p') => {
+                    app.start_probe(ProbePlan::partial(app.config.partial_samples))
+                }
+                KeyCode::Char('P') => app.start_probe(ProbePlan::full()),
+                KeyCode::Char('m') => app.toggle_monitoring(),
+                KeyCode::Char('c') => app.config_open = true,
+                _ => {}
             }
         }
     }
@@ -1770,10 +1788,10 @@ fn render_result_lines(record: Option<&ProbeRecord>, spinner: usize) -> Vec<Line
 }
 
 fn expand_home(value: String) -> PathBuf {
-    if let Some(rest) = value.strip_prefix("~/") {
-        if let Ok(home) = std::env::var("HOME") {
-            return PathBuf::from(home).join(rest);
-        }
+    if let Some(rest) = value.strip_prefix("~/")
+        && let Ok(home) = std::env::var("HOME")
+    {
+        return PathBuf::from(home).join(rest);
     }
     PathBuf::from(value)
 }
@@ -1833,7 +1851,7 @@ fn notify_mismatch(message: &str) {
         message.replace('\u{7}', "")
     );
     let _ = io::stdout().flush();
-    let escaped = message.replace('"', "\\\"");
+    let escaped = escape_applescript_string(message);
     let _ = Command::new("osascript")
         .args([
             "-e",
@@ -1843,6 +1861,14 @@ fn notify_mismatch(message: &str) {
             ),
         ])
         .spawn();
+}
+
+fn escape_applescript_string(value: &str) -> String {
+    value
+        .replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace('\r', "\\r")
+        .replace('\n', "\\n")
 }
 
 fn failed_probe_record(parent_thread_id: &str, probe_mode: &str) -> ProbeRecord {
@@ -1899,10 +1925,10 @@ fn build_session_rows(threads: &[ThreadInfo], hidden_ids: &[String]) -> Vec<Sess
         if hidden.contains(&thread.id) {
             continue;
         }
-        if let Some(parent) = thread_parent_id(thread) {
-            if ids.contains_key(parent) {
-                children.entry(parent.to_owned()).or_default().push(index);
-            }
+        if let Some(parent) = thread_parent_id(thread)
+            && ids.contains_key(parent)
+        {
+            children.entry(parent.to_owned()).or_default().push(index);
         }
     }
     let mut rows = Vec::with_capacity(threads.len());
@@ -2024,23 +2050,23 @@ fn load_preview(thread: &ThreadInfo, history_path: &PathBuf) -> Result<PreviewDa
         let codex_home = expand_home("~/.codex".into());
         find_latest_rollout_path(&codex_home, &thread.id).ok()
     });
-    if let Some(path) = rollout_path {
-        if path.is_file() {
-            let file = fs::File::open(path)?;
-            for line in BufReader::new(file).lines() {
-                let line = line?;
-                if let Ok(value) = serde_json::from_str::<Value>(&line) {
-                    if let Some(message) = message_from_rollout_record(&value) {
-                        if messages.last().is_some_and(|previous: &PreviewMessage| {
-                            previous.role == message.role && previous.text == message.text
-                        }) {
-                            continue;
-                        }
-                        messages.push(message);
-                        if messages.len() > 8 {
-                            messages.remove(0);
-                        }
-                    }
+    if let Some(path) = rollout_path
+        && path.is_file()
+    {
+        let file = fs::File::open(path)?;
+        for line in BufReader::new(file).lines() {
+            let line = line?;
+            if let Ok(value) = serde_json::from_str::<Value>(&line)
+                && let Some(message) = message_from_rollout_record(&value)
+            {
+                if messages.last().is_some_and(|previous: &PreviewMessage| {
+                    previous.role == message.role && previous.text == message.text
+                }) {
+                    continue;
+                }
+                messages.push(message);
+                if messages.len() > 8 {
+                    messages.remove(0);
                 }
             }
         }
@@ -2059,10 +2085,10 @@ fn latest_probe_for(path: &PathBuf, thread_id: &str) -> Result<Option<ProbeRecor
     let mut latest = None;
     for line in BufReader::new(fs::File::open(path)?).lines() {
         let line = line?;
-        if let Ok(record) = serde_json::from_str::<ProbeRecord>(&line) {
-            if record.parent_thread_id == thread_id {
-                latest = Some(record);
-            }
+        if let Ok(record) = serde_json::from_str::<ProbeRecord>(&line)
+            && record.parent_thread_id == thread_id
+        {
+            latest = Some(record);
         }
     }
     Ok(latest)
@@ -2074,7 +2100,7 @@ fn load_probe_history(path: &PathBuf) -> HashMap<String, ProbeRecord> {
         return history;
     }
     if let Ok(file) = fs::File::open(path) {
-        for line in BufReader::new(file).lines().flatten() {
+        for line in BufReader::new(file).lines().map_while(Result::ok) {
             if let Ok(record) = serde_json::from_str::<ProbeRecord>(&line) {
                 history.insert(record.parent_thread_id.clone(), record);
             }
@@ -2368,7 +2394,11 @@ fn run_probe(
             expected_count: challenge.expected_count,
         })
         .collect::<Vec<_>>();
-    let analysis = detector.analyze(&analysis_outputs, plan.strict).ok();
+    let analysis = Some(
+        detector
+            .analyze(&analysis_outputs, plan.strict)
+            .map_err(|error| anyhow!("fingerprint scoring failed: {error}"))?,
+    );
 
     let completed_at = current_timestamp_ms();
     Ok(ProbeRecord {
@@ -2401,6 +2431,7 @@ fn run_probe(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn send_progress(
     tx: &Sender<UiEvent>,
     stage: ProbeStage,
@@ -2430,6 +2461,7 @@ fn collect_turn_output(
 ) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut output = String::new();
+    let mut turn_completed = false;
     while Instant::now() < deadline {
         let message = socket.read()?;
         let Message::Text(text) = message else {
@@ -2452,34 +2484,33 @@ fn collect_turn_output(
                 "context compacting",
             );
         }
-        if method.contains("delta") {
-            if let Some(delta) = value
+        if method.contains("delta")
+            && let Some(delta) = value
                 .pointer("/params/delta")
                 .and_then(Value::as_str)
                 .or_else(|| value.pointer("/params/text").and_then(Value::as_str))
-            {
-                output.push_str(delta);
-                send_progress(
-                    tx,
-                    ProbeStage::Sampling,
-                    current,
-                    total,
-                    count_numbers(&output),
-                    output.len(),
-                    output.lines().last().unwrap_or(""),
-                    &format!("streaming sample {current}/{total}"),
-                );
-            }
+        {
+            output.push_str(delta);
+            send_progress(
+                tx,
+                ProbeStage::Sampling,
+                current,
+                total,
+                count_numbers(&output),
+                output.len(),
+                output.lines().last().unwrap_or(""),
+                &format!("streaming sample {current}/{total}"),
+            );
         }
         if method == "item/completed" {
             let item = value
                 .pointer("/params/item")
                 .cloned()
                 .unwrap_or(Value::Null);
-            if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
-                if let Some(text) = item.get("text").and_then(Value::as_str) {
-                    output = text.to_owned();
-                }
+            if item.get("type").and_then(Value::as_str) == Some("agentMessage")
+                && let Some(text) = item.get("text").and_then(Value::as_str)
+            {
+                output = text.to_owned();
             }
         }
         if method == "turn/completed" {
@@ -2493,8 +2524,12 @@ fn collect_turn_output(
                 output.lines().last().unwrap_or(""),
                 &format!("sample {current}/{total} completed"),
             );
+            turn_completed = true;
             break;
         }
+    }
+    if !turn_completed {
+        return Err(anyhow!("turn timed out before turn/completed"));
     }
     Ok(output)
 }
@@ -2549,52 +2584,72 @@ impl SnapshotServer {
             .strip_prefix(&sessions_root)
             .context("rollout is outside Codex sessions")?;
         let rollout_path = root.join("sessions").join(relative);
-        fs::create_dir_all(&root)?;
-        copy_rollout_lineage(&codex_home, &root, source_rollout.clone())?;
-
-        let config = codex_home.join("config.toml");
-        if config.exists() {
-            fs::copy(config, root.join("config.toml"))?;
-        }
-        let catalog = codex_home.join("cc-switch-model-catalog.json");
-        if catalog.exists() {
-            fs::copy(catalog, root.join("cc-switch-model-catalog.json"))?;
-        }
-
         let socket_path = root.join("app-server.sock");
-        let codex_bin = std::env::var_os("CODEX_APP_SERVER_BIN")
-            .map(PathBuf::from)
-            .filter(|path| path.exists())
-            .or_else(|| {
-                let path = PathBuf::from(
-                    "/Users/summer/.codex/packages/app-server-daemon/current/bin/codex",
-                );
-                path.exists().then_some(path)
-            })
-            .unwrap_or_else(|| PathBuf::from("codex"));
-        let child = Command::new(codex_bin)
-            .arg("app-server")
-            .arg("--listen")
-            .arg(format!("unix://{}", socket_path.display()))
-            .env("CODEX_HOME", &root)
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()
-            .context("start snapshot Codex app-server")?;
+        let mut child: Option<Child> = None;
+        let result = (|| -> Result<Self> {
+            fs::create_dir_all(&root)?;
+            copy_rollout_lineage(&codex_home, &root, source_rollout.clone())?;
 
-        let deadline = Instant::now() + Duration::from_secs(15);
-        while Instant::now() < deadline {
-            if socket_path.exists() {
-                return Ok(Self {
-                    root,
-                    socket_path,
-                    rollout_path,
-                    child,
-                });
+            let config = codex_home.join("config.toml");
+            if config.exists() {
+                fs::copy(config, root.join("config.toml"))?;
             }
-            thread::sleep(Duration::from_millis(50));
+            let catalog = codex_home.join("cc-switch-model-catalog.json");
+            if catalog.exists() {
+                fs::copy(catalog, root.join("cc-switch-model-catalog.json"))?;
+            }
+
+            let codex_bin = std::env::var_os("CODEX_APP_SERVER_BIN")
+                .map(PathBuf::from)
+                .filter(|path| path.exists())
+                .or_else(|| {
+                    let path = PathBuf::from(
+                        "/Users/summer/.codex/packages/app-server-daemon/current/bin/codex",
+                    );
+                    path.exists().then_some(path)
+                })
+                .unwrap_or_else(|| PathBuf::from("codex"));
+            child = Some(
+                Command::new(codex_bin)
+                    .arg("app-server")
+                    .arg("--listen")
+                    .arg(format!("unix://{}", socket_path.display()))
+                    .env("CODEX_HOME", &root)
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                    .context("start snapshot Codex app-server")?,
+            );
+
+            let deadline = Instant::now() + Duration::from_secs(15);
+            while Instant::now() < deadline {
+                if socket_path.exists() {
+                    return Ok(Self {
+                        root: root.clone(),
+                        socket_path: socket_path.clone(),
+                        rollout_path: rollout_path.clone(),
+                        child: child.take().context("snapshot child disappeared")?,
+                    });
+                }
+                if let Some(process) = child.as_mut()
+                    && let Some(status) = process.try_wait()?
+                {
+                    return Err(anyhow!(
+                        "snapshot app-server exited before creating its socket: {status}"
+                    ));
+                }
+                thread::sleep(Duration::from_millis(50));
+            }
+            Err(anyhow!("snapshot app-server did not create its socket"))
+        })();
+        if result.is_err() {
+            if let Some(mut process) = child {
+                let _ = process.kill();
+                let _ = process.wait();
+            }
+            let _ = fs::remove_dir_all(&root);
         }
-        Err(anyhow!("snapshot app-server did not create its socket"))
+        result
     }
 }
 
@@ -2606,7 +2661,7 @@ impl Drop for SnapshotServer {
     }
 }
 
-fn find_latest_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<PathBuf> {
+fn find_latest_rollout_path(codex_home: &Path, thread_id: &str) -> Result<PathBuf> {
     let root = codex_home.join("sessions");
     let mut pending = vec![root];
     let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
@@ -2639,11 +2694,7 @@ fn find_latest_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<Pat
     })
 }
 
-fn copy_rollout_lineage(
-    codex_home: &PathBuf,
-    snapshot_root: &PathBuf,
-    initial: PathBuf,
-) -> Result<()> {
+fn copy_rollout_lineage(codex_home: &Path, snapshot_root: &Path, initial: PathBuf) -> Result<()> {
     let sessions_root = codex_home.join("sessions");
     let mut pending = vec![initial];
     let mut copied = std::collections::HashSet::new();
@@ -2672,7 +2723,7 @@ fn copy_rollout_lineage(
     Ok(())
 }
 
-fn history_base_thread_id(path: &PathBuf) -> Result<Option<String>> {
+fn history_base_thread_id(path: &Path) -> Result<Option<String>> {
     let file = fs::File::open(path)?;
     let mut reader = BufReader::new(file);
     let mut first_line = String::new();
@@ -2688,7 +2739,7 @@ fn history_base_thread_id(path: &PathBuf) -> Result<Option<String>> {
         .map(str::to_owned))
 }
 
-fn find_lineage_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<PathBuf> {
+fn find_lineage_rollout_path(codex_home: &Path, thread_id: &str) -> Result<PathBuf> {
     let root = codex_home.join("sessions");
     let suffix = format!("{thread_id}.jsonl");
     let mut pending = vec![root];
