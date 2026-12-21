@@ -70,6 +70,8 @@ struct ProbeRecord {
     probe_turn_id: String,
     challenge_id: String,
     expected_count: u64,
+    fork_mode: String,
+    request_equivalence: String,
     duration_ms: u128,
     canary: String,
     output: String,
@@ -563,22 +565,16 @@ fn run_probe(socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> 
         "ephemeral": true,
         "excludeTurns": true
     });
-    let fork = match rpc(&mut socket, 2, "thread/fork", fork_params.clone()) {
-        Ok(value) => value,
-        Err(error) if error.to_string().contains("requires a loaded parent") => {
-            rpc(
-                &mut socket,
-                3,
-                "thread/resume",
-                json!({
-                    "threadId": parent.id,
-                    "excludeTurns": true
-                }),
-            )?;
-            rpc(&mut socket, 4, "thread/fork", fork_params)?
+    let fork = rpc(&mut socket, 2, "thread/fork", fork_params).map_err(|error| {
+        if error.to_string().contains("requires a loaded parent") {
+            anyhow!(
+                "strict prediction fork unavailable: parent {} is not loaded in this app-server. It is owned by another Codex writer or daemon",
+                short_id(&parent.id)
+            )
+        } else {
+            error
         }
-        Err(error) => return Err(error),
-    };
+    })?;
     let fork_thread_id = fork
         .pointer("/thread/id")
         .and_then(Value::as_str)
@@ -653,6 +649,8 @@ fn run_probe(socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> 
         probe_turn_id: turn_id,
         challenge_id: challenge.id,
         expected_count: challenge.expected_count,
+        fork_mode: "prediction".into(),
+        request_equivalence: "verified_by_prediction_mode".into(),
         duration_ms: started.elapsed().as_millis(),
         canary: challenge.prompt,
         output,
