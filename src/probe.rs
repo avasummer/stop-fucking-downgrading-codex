@@ -13,10 +13,239 @@ use crate::{
     model::{ProbePlan, ProbeProgress, ProbeRecord, ProbeStage, ThreadInfo, UiEvent},
     rpc::{initialize, is_compaction_event, rpc, rpc_observed, ws_connect},
     snapshot::SnapshotServer,
-    storage::{current_timestamp_ms, short_id, timestamp_text, truncate},
+    storage::{audio_fixture_path, current_timestamp_ms, short_id, timestamp_text, truncate},
 };
 
 pub(crate) fn run_probe(
+    socket_path: &PathBuf,
+    parent: &ThreadInfo,
+    plan: ProbePlan,
+    tx: &Sender<UiEvent>,
+) -> Result<ProbeRecord> {
+    if is_astra63_model(parent.model.as_deref()) {
+        run_audio_probe(socket_path, parent, plan, tx)
+    } else {
+        run_numeric_probe(socket_path, parent, plan, tx)
+    }
+}
+
+fn is_astra63_model(model: Option<&str>) -> bool {
+    model
+        .unwrap_or_default()
+        .to_ascii_lowercase()
+        .contains("gpt-6.3-astra")
+}
+
+fn run_audio_probe(
+    _socket_path: &PathBuf,
+    parent: &ThreadInfo,
+    _plan: ProbePlan,
+    tx: &Sender<UiEvent>,
+) -> Result<ProbeRecord> {
+    let started = Instant::now();
+    let parent_thread_id = parent.id.as_str();
+    let audio_path = audio_fixture_path()?;
+    let prompt =
+        "请直接回答你在音频里听到了什么。只描述听到的声音，不要调用工具，不要分析文件格式。";
+
+    send_progress(
+        tx,
+        parent_thread_id,
+        ProbeStage::Preparing,
+        0,
+        1,
+        0,
+        0,
+        "",
+        "preparing Astra 6.3 native audio probe",
+    );
+    let snapshot = SnapshotServer::start(parent)?;
+    let mut socket = ws_connect(&snapshot.socket_path)?;
+    initialize(&mut socket)?;
+
+    send_progress(
+        tx,
+        parent_thread_id,
+        ProbeStage::Preparing,
+        0,
+        1,
+        0,
+        0,
+        "",
+        "restoring paginated context",
+    );
+    rpc_observed(
+        &mut socket,
+        2,
+        "thread/resume",
+        json!({
+            "threadId": parent.id,
+            "path": snapshot.rollout_path,
+            "excludeTurns": true
+        }),
+        |value| {
+            if is_compaction_event(value) {
+                send_progress(
+                    tx,
+                    parent_thread_id,
+                    ProbeStage::Compacting,
+                    0,
+                    1,
+                    0,
+                    0,
+                    "",
+                    "context compacting",
+                );
+            }
+        },
+    )?;
+
+    send_progress(
+        tx,
+        parent_thread_id,
+        ProbeStage::Forking,
+        1,
+        1,
+        0,
+        0,
+        "",
+        "creating prediction fork for native audio",
+    );
+    let fork = rpc(
+        &mut socket,
+        3,
+        "thread/fork",
+        json!({
+            "threadId": parent.id,
+            "experimentalPredictionMode": true,
+            "ephemeral": true,
+            "excludeTurns": true
+        }),
+    )?;
+    let fork_thread_id = fork
+        .pointer("/thread/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("audio probe fork response has no thread id"))?
+        .to_owned();
+
+    send_progress(
+        tx,
+        parent_thread_id,
+        ProbeStage::Requesting,
+        1,
+        1,
+        0,
+        0,
+        "",
+        "sending native audio and asking what was heard",
+    );
+    let turn = rpc(
+        &mut socket,
+        4,
+        "turn/start",
+        json!({
+            "threadId": fork_thread_id,
+            "input": [
+                {"type": "text", "text": prompt},
+                {"type": "localAudio", "path": audio_path}
+            ]
+        }),
+    )?;
+    let turn_id = turn
+        .pointer("/turn/id")
+        .and_then(Value::as_str)
+        .ok_or_else(|| anyhow!("audio probe turn response has no turn id"))?
+        .to_owned();
+    let output = collect_turn_output(&mut socket, tx, parent_thread_id, 1, 1)?;
+    if output.is_empty() {
+        return Err(anyhow!("audio probe completed without an agent message"));
+    }
+    let verdict = classify_audio_response(&output);
+    let completed_at = current_timestamp_ms();
+    send_progress(
+        tx,
+        parent_thread_id,
+        ProbeStage::Verifying,
+        1,
+        1,
+        0,
+        output.len(),
+        output.lines().last().unwrap_or(""),
+        &format!("native audio result: {verdict}"),
+    );
+    Ok(ProbeRecord {
+        parent_thread_id: parent.id.clone(),
+        fork_thread_id: fork_thread_id.clone(),
+        probe_turn_id: turn_id.clone(),
+        challenge_id: "astra63-native-audio".into(),
+        expected_count: 0,
+        fork_mode: "prediction".into(),
+        request_equivalence: "verified_by_prediction_mode+native_audio".into(),
+        duration_ms: started.elapsed().as_millis(),
+        canary: prompt.into(),
+        output: output.clone(),
+        probe_mode: "astra63-audio".into(),
+        sample_count: 1,
+        fork_thread_ids: vec![fork_thread_id],
+        probe_turn_ids: vec![turn_id],
+        canaries: vec![prompt.into()],
+        outputs: vec![output],
+        analysis: None,
+        status: "completed".into(),
+        timestamp_ms: completed_at,
+        timestamp_text: timestamp_text(completed_at),
+        fingerprint_kind: "astra63_audio".into(),
+        audio_verdict: verdict.into(),
+    })
+}
+
+fn classify_audio_response(text: &str) -> &'static str {
+    let normalized = text.to_ascii_lowercase();
+    let refusal_patterns = [
+        "can't hear",
+        "cannot hear",
+        "unable to hear",
+        "don't hear",
+        "do not hear",
+        "can't access the audio",
+        "cannot access the audio",
+        "can't process audio",
+        "cannot process audio",
+        "unable to process audio",
+        "unsupported audio",
+        "audio is not supported",
+        "无法听到",
+        "听不到",
+        "无法处理音频",
+        "不能处理音频",
+        "无法识别音频",
+        "不能识别音频",
+        "无法分析音频",
+        "不支持音频",
+        "无法访问音频",
+    ];
+    if refusal_patterns
+        .iter()
+        .any(|pattern| normalized.contains(pattern))
+    {
+        return "unsupported";
+    }
+    let heard_patterns = [
+        "嗡鸣", "蜂鸣", "滋", "电子", "高频", "低频", "声音", "音效", "听到", "buzz", "hum",
+        "beep", "tone", "whine", "drone", "sound", "hear",
+    ];
+    if text.chars().count() >= 8
+        && heard_patterns
+            .iter()
+            .any(|pattern| normalized.contains(pattern))
+    {
+        "heard"
+    } else {
+        "inconclusive"
+    }
+}
+
+fn run_numeric_probe(
     _socket_path: &PathBuf,
     parent: &ThreadInfo,
     plan: ProbePlan,
@@ -210,6 +439,8 @@ pub(crate) fn run_probe(
         status: "completed".into(),
         timestamp_ms: completed_at,
         timestamp_text: timestamp_text(completed_at),
+        fingerprint_kind: "numeric".into(),
+        audio_verdict: String::new(),
     })
 }
 
@@ -336,4 +567,36 @@ pub(crate) fn count_numbers(text: &str) -> usize {
         }
     }
     count
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{classify_audio_response, is_astra63_model};
+
+    #[test]
+    fn astra_model_uses_audio_probe() {
+        assert!(is_astra63_model(Some("gpt-6.3-astra")));
+        assert!(!is_astra63_model(Some("gpt-6-luna")));
+    }
+
+    #[test]
+    fn audio_description_is_heard() {
+        assert_eq!(
+            classify_audio_response("一段持续的高频嗡鸣声，像电子设备发出的滋声。"),
+            "heard"
+        );
+    }
+
+    #[test]
+    fn audio_refusal_is_unsupported() {
+        assert_eq!(
+            classify_audio_response("我听不到音频，也不支持音频输入。"),
+            "unsupported"
+        );
+    }
+
+    #[test]
+    fn unrelated_answer_is_inconclusive() {
+        assert_eq!(classify_audio_response("我不确定。"), "inconclusive");
+    }
 }

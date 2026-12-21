@@ -6,6 +6,8 @@ A local TUI for checking whether a running Codex session still behaves like its 
 
 The monitor uses Codex app-server thread/fork with experimentalPredictionMode=true and ephemeral=true, keeps the fork and turn/start on one WebSocket connection, and injects a canary prompt into the fork. The full inherited tool catalog is preserved.
 
+For sessions whose model is `gpt-6.3-astra`, the probe uses the native `localAudio` input path. It sends the local fixture at `~/Downloads/test.mp3` and asks the model to describe what it heard. Set `SFDC_AUDIO_FIXTURE` to override the fixture path. A concrete audio description is recorded as `heard`. Audio refusals and unsupported-input responses are recorded as mismatches and still trigger the configured notification.
+
 For Codex Desktop sessions, the monitor copies the persisted rollout into a temporary isolated CODEX_HOME, starts a private app-server, resumes that snapshot, and performs the prediction fork there. This avoids the Desktop stdio app-server writer lock while keeping the probe in strict prediction mode.
 
 Model fingerprint scoring uses the open-source lmfpd Rust SDK and its published reference bank.

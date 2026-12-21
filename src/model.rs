@@ -79,6 +79,10 @@ pub(crate) struct ProbeRecord {
     pub(crate) timestamp_ms: u64,
     #[serde(default)]
     pub(crate) timestamp_text: String,
+    #[serde(default)]
+    pub(crate) fingerprint_kind: String,
+    #[serde(default)]
+    pub(crate) audio_verdict: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

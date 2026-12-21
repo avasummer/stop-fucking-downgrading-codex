@@ -1,4 +1,4 @@
-use anyhow::Result;
+use anyhow::{Result, anyhow};
 use std::{
     collections::HashMap,
     fs,
@@ -74,6 +74,19 @@ pub(crate) fn truncate(value: &str, max_chars: usize) -> String {
         output.push('…');
     }
     output
+}
+
+pub(crate) fn audio_fixture_path() -> Result<PathBuf> {
+    let configured =
+        std::env::var("SFDC_AUDIO_FIXTURE").unwrap_or_else(|_| "~/Downloads/test.mp3".into());
+    let path = expand_home(configured);
+    if !path.is_file() {
+        return Err(anyhow!(
+            "Astra 6.3 audio fixture does not exist: {}. Set SFDC_AUDIO_FIXTURE to an audio file",
+            path.display()
+        ));
+    }
+    Ok(path)
 }
 
 pub(crate) fn current_timestamp_ms() -> u64 {
@@ -161,6 +174,8 @@ pub(crate) fn failed_probe_record(parent_thread_id: &str, probe_mode: &str) -> P
         status: "failed".into(),
         timestamp_ms: completed_at,
         timestamp_text: timestamp_text(completed_at),
+        fingerprint_kind: "numeric".into(),
+        audio_verdict: String::new(),
     }
 }
 

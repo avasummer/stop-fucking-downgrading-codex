@@ -607,6 +607,9 @@ impl App {
     }
 
     pub(crate) fn probe_matches_expected(&self, record: &ProbeRecord) -> bool {
+        if record.fingerprint_kind == "astra63_audio" {
+            return record.audio_verdict == "heard";
+        }
         let Some(parent) = self
             .threads
             .iter()

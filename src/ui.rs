@@ -712,6 +712,28 @@ pub(crate) fn thread_status(app: &App, thread: &ThreadInfo) -> (&'static str, St
             "no probe [never]".into(),
         );
     };
+    if record.fingerprint_kind == "astra63_audio" {
+        return match record.audio_verdict.as_str() {
+            "heard" => (
+                "●",
+                Style::default().fg(Color::Green),
+                format!("audio heard [{}]", relative_time(record.timestamp_ms)),
+            ),
+            "unsupported" => (
+                "●",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                format!("audio unsupported [{}]", relative_time(record.timestamp_ms)),
+            ),
+            _ => (
+                "●",
+                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                format!(
+                    "audio inconclusive [{}]",
+                    relative_time(record.timestamp_ms)
+                ),
+            ),
+        };
+    }
     let expected = thread
         .model
         .as_deref()
@@ -769,6 +791,52 @@ pub(crate) fn render_result_lines(
     } else {
         record.probe_mode.as_str()
     };
+    if record.fingerprint_kind == "astra63_audio" {
+        let (label, color) = match record.audio_verdict.as_str() {
+            "heard" => ("heard", Color::Green),
+            "unsupported" => ("unsupported", Color::Red),
+            _ => ("inconclusive", Color::Yellow),
+        };
+        return vec![
+            Line::from(vec![
+                Span::styled(
+                    model_logo("gpt-6.3-astra", spinner),
+                    Style::default().fg(color),
+                ),
+                Span::raw(" "),
+                Span::styled(
+                    format!("Astra 6.3 audio · {label}"),
+                    Style::default().fg(color).add_modifier(Modifier::BOLD),
+                ),
+                Span::raw("  "),
+                Span::styled(mode.to_owned(), Style::default().fg(Color::Gray)),
+            ]),
+            Line::from(Span::styled(
+                format!(
+                    "latest · {} · {}",
+                    if record.timestamp_text.is_empty() {
+                        "unknown time"
+                    } else {
+                        record.timestamp_text.as_str()
+                    },
+                    relative_time(record.timestamp_ms)
+                ),
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from(Span::styled(
+                truncate(record.output.lines().next().unwrap_or(""), 110),
+                Style::default().fg(if label == "heard" {
+                    Color::Gray
+                } else {
+                    Color::Red
+                }),
+            )),
+            Line::from(Span::styled(
+                format!("{} ms · native audio fixture", record.duration_ms),
+                Style::default().fg(Color::DarkGray),
+            )),
+        ];
+    }
     let mut lines = vec![Line::from(vec![
         Span::styled(
             model_logo(&prediction, spinner),
