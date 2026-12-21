@@ -17,13 +17,15 @@ use ratatui::{
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    fs,
     fs::OpenOptions,
     io::{self, Read, Write},
     os::unix::net::UnixStream,
     path::PathBuf,
+    process::{Child, Command, Stdio},
     sync::mpsc::{self, Receiver, Sender},
     thread,
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tungstenite::{Message, WebSocket, protocol::Role};
 
@@ -554,10 +556,22 @@ fn load_threads(socket_path: &PathBuf, limit: usize) -> Result<Vec<ThreadInfo>> 
     Ok(response.data)
 }
 
-fn run_probe(socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> {
+fn run_probe(_socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> {
     let started = Instant::now();
-    let mut socket = ws_connect(socket_path)?;
+    let snapshot = SnapshotServer::start(parent)?;
+    let mut socket = ws_connect(&snapshot.socket_path)?;
     initialize(&mut socket)?;
+
+    rpc(
+        &mut socket,
+        2,
+        "thread/resume",
+        json!({
+            "threadId": parent.id,
+            "path": snapshot.rollout_path,
+            "excludeTurns": true
+        }),
+    )?;
 
     let fork_params = json!({
         "threadId": parent.id,
@@ -565,15 +579,11 @@ fn run_probe(socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> 
         "ephemeral": true,
         "excludeTurns": true
     });
-    let fork = rpc(&mut socket, 2, "thread/fork", fork_params).map_err(|error| {
-        if error.to_string().contains("requires a loaded parent") {
-            anyhow!(
-                "strict prediction fork unavailable: parent {} is not loaded in this app-server. It is owned by another Codex writer or daemon",
-                short_id(&parent.id)
-            )
-        } else {
-            error
-        }
+    let fork = rpc(&mut socket, 3, "thread/fork", fork_params).map_err(|error| {
+        anyhow!(
+            "strict prediction fork failed for {}: {error:#}",
+            short_id(&parent.id)
+        )
     })?;
     let fork_thread_id = fork
         .pointer("/thread/id")
@@ -588,7 +598,7 @@ fn run_probe(socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> 
 
     let turn = rpc(
         &mut socket,
-        5,
+        4,
         "turn/start",
         json!({
             "threadId": fork_thread_id,
@@ -656,5 +666,118 @@ fn run_probe(socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> 
         output,
         analysis,
         status: "completed".into(),
+    })
+}
+
+struct SnapshotServer {
+    root: PathBuf,
+    socket_path: PathBuf,
+    rollout_path: PathBuf,
+    child: Child,
+}
+
+impl SnapshotServer {
+    fn start(parent: &ThreadInfo) -> Result<Self> {
+        let codex_home = expand_home("~/.codex".into());
+        let source_rollout = find_rollout_path(&codex_home, &parent.id)?;
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("codex-fingerprint-snapshot-{stamp}"));
+        let relative = source_rollout
+            .strip_prefix(codex_home.join("sessions"))
+            .context("rollout is outside Codex sessions")?;
+        let rollout_path = root.join("sessions").join(relative);
+        if let Some(parent_dir) = rollout_path.parent() {
+            fs::create_dir_all(parent_dir)?;
+        }
+        fs::create_dir_all(&root)?;
+        fs::copy(&source_rollout, &rollout_path)?;
+
+        let config = codex_home.join("config.toml");
+        if config.exists() {
+            fs::copy(config, root.join("config.toml"))?;
+        }
+        let catalog = codex_home.join("cc-switch-model-catalog.json");
+        if catalog.exists() {
+            fs::copy(catalog, root.join("cc-switch-model-catalog.json"))?;
+        }
+
+        let socket_path = root.join("app-server.sock");
+        let codex_bin = std::env::var_os("CODEX_APP_SERVER_BIN")
+            .map(PathBuf::from)
+            .filter(|path| path.exists())
+            .or_else(|| {
+                let path = PathBuf::from(
+                    "/Users/summer/.codex/packages/app-server-daemon/current/bin/codex",
+                );
+                path.exists().then_some(path)
+            })
+            .unwrap_or_else(|| PathBuf::from("codex"));
+        let child = Command::new(codex_bin)
+            .arg("app-server")
+            .arg("--listen")
+            .arg(format!("unix://{}", socket_path.display()))
+            .env("CODEX_HOME", &root)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .context("start snapshot Codex app-server")?;
+
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if socket_path.exists() {
+                return Ok(Self {
+                    root,
+                    socket_path,
+                    rollout_path,
+                    child,
+                });
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        Err(anyhow!("snapshot app-server did not create its socket"))
+    }
+}
+
+impl Drop for SnapshotServer {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn find_rollout_path(codex_home: &PathBuf, thread_id: &str) -> Result<PathBuf> {
+    let root = codex_home.join("sessions");
+    let mut pending = vec![root];
+    let mut best: Option<(std::time::SystemTime, PathBuf)> = None;
+    while let Some(dir) = pending.pop() {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if path.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            let name = path
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default();
+            if !name.contains(thread_id) || !name.ends_with(".jsonl") {
+                continue;
+            }
+            let modified = entry.metadata()?.modified().unwrap_or(UNIX_EPOCH);
+            if best.as_ref().is_none_or(|(current, _)| modified > *current) {
+                best = Some((modified, path));
+            }
+        }
+    }
+    best.map(|(_, path)| path).ok_or_else(|| {
+        anyhow!(
+            "cannot find persisted rollout for thread {}",
+            short_id(thread_id)
+        )
     })
 }
