@@ -45,8 +45,7 @@ fn run_audio_probe(
     let started = Instant::now();
     let parent_thread_id = parent.id.as_str();
     let audio_path = audio_fixture_path()?;
-    let prompt =
-        "请直接回答你在音频里听到了什么。只描述听到的声音，不要调用工具，不要分析文件格式。";
+    let prompt = audio_probe_prompt();
 
     send_progress(
         tx,
@@ -243,6 +242,10 @@ fn classify_audio_response(text: &str) -> &'static str {
     } else {
         "inconclusive"
     }
+}
+
+fn audio_probe_prompt() -> &'static str {
+    "请直接回答你在音频里听到了什么。只描述听到的声音。严禁调用任何工具，包括 exec。不要分析文件格式，也不要读取或检查音频文件。"
 }
 
 fn run_numeric_probe(
@@ -571,7 +574,7 @@ pub(crate) fn count_numbers(text: &str) -> usize {
 
 #[cfg(test)]
 mod tests {
-    use super::{classify_audio_response, is_astra63_model};
+    use super::{audio_probe_prompt, classify_audio_response, is_astra63_model};
 
     #[test]
     fn astra_model_uses_audio_probe() {
@@ -598,5 +601,12 @@ mod tests {
     #[test]
     fn unrelated_answer_is_inconclusive() {
         assert_eq!(classify_audio_response("我不确定。"), "inconclusive");
+    }
+
+    #[test]
+    fn audio_prompt_forbids_tools_and_file_inspection() {
+        let prompt = audio_probe_prompt();
+        assert!(prompt.contains("严禁调用任何工具"));
+        assert!(prompt.contains("不要读取或检查音频文件"));
     }
 }
