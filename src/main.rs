@@ -1819,6 +1819,16 @@ fn ws_connect(socket: &PathBuf) -> Result<WebSocket<UnixStream>> {
 }
 
 fn rpc(socket: &mut WebSocket<UnixStream>, id: u64, method: &str, params: Value) -> Result<Value> {
+    rpc_observed(socket, id, method, params, |_| {})
+}
+
+fn rpc_observed(
+    socket: &mut WebSocket<UnixStream>,
+    id: u64,
+    method: &str,
+    params: Value,
+    mut observer: impl FnMut(&Value),
+) -> Result<Value> {
     socket.send(Message::Text(
         serde_json::to_string(&json!({
             "jsonrpc": "2.0",
@@ -1835,6 +1845,7 @@ fn rpc(socket: &mut WebSocket<UnixStream>, id: u64, method: &str, params: Value)
             continue;
         };
         let value: Value = serde_json::from_str(&text)?;
+        observer(&value);
         if value.get("id").and_then(Value::as_u64) == Some(id) {
             if let Some(error) = value.get("error") {
                 return Err(anyhow!("RPC {method} failed: {error}"));
@@ -1842,6 +1853,25 @@ fn rpc(socket: &mut WebSocket<UnixStream>, id: u64, method: &str, params: Value)
             return Ok(value.get("result").cloned().unwrap_or(Value::Null));
         }
     }
+}
+
+fn is_compaction_event(value: &Value) -> bool {
+    let method = value
+        .get("method")
+        .and_then(Value::as_str)
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if method.contains("compact") || method.contains("compaction") {
+        return true;
+    }
+    value
+        .pointer("/params/item/type")
+        .and_then(Value::as_str)
+        .map(|item_type| {
+            let item_type = item_type.to_ascii_lowercase();
+            item_type.contains("compact") || item_type.contains("compaction")
+        })
+        .unwrap_or(false)
 }
 
 fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<()> {
@@ -1904,7 +1934,7 @@ fn run_probe(
 
     send_progress(
         tx,
-        ProbeStage::Compacting,
+        ProbeStage::Preparing,
         0,
         plan.samples,
         0,
@@ -1912,7 +1942,7 @@ fn run_probe(
         "",
         "restoring paginated context",
     );
-    rpc(
+    rpc_observed(
         &mut socket,
         2,
         "thread/resume",
@@ -1921,6 +1951,20 @@ fn run_probe(
             "path": snapshot.rollout_path,
             "excludeTurns": true
         }),
+        |value| {
+            if is_compaction_event(value) {
+                send_progress(
+                    tx,
+                    ProbeStage::Compacting,
+                    0,
+                    plan.samples,
+                    0,
+                    0,
+                    "",
+                    "context compacting",
+                );
+            }
+        },
     )?;
 
     let challenges = generate_challenges(plan.samples)?;
@@ -2081,6 +2125,18 @@ fn collect_turn_output(
             .get("method")
             .and_then(Value::as_str)
             .unwrap_or_default();
+        if is_compaction_event(&value) {
+            send_progress(
+                tx,
+                ProbeStage::Compacting,
+                current,
+                total,
+                count_numbers(&output),
+                output.len(),
+                output.lines().last().unwrap_or(""),
+                "context compacting",
+            );
+        }
         if method.contains("delta") {
             if let Some(delta) = value
                 .pointer("/params/delta")
