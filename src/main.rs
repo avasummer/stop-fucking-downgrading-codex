@@ -9,14 +9,15 @@ use lmfpd::{Analysis, Detector, LoadOptions, Output, generate_challenges};
 use ratatui::{
     Terminal,
     backend::CrosstermBackend,
-    layout::{Constraint, Direction, Layout},
+    layout::{Alignment, Constraint, Direction, Layout},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, Gauge, List, ListItem, ListState, Paragraph, Wrap},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::{
+    collections::{HashMap, HashSet},
     fs,
     fs::OpenOptions,
     io::{self, BufRead, BufReader, Read, Write},
@@ -60,6 +61,14 @@ struct ThreadInfo {
     model: Option<String>,
     #[serde(default)]
     path: Option<PathBuf>,
+    #[serde(default, rename = "parentThreadId")]
+    parent_thread_id: Option<String>,
+    #[serde(default, rename = "forkedFromId")]
+    forked_from_id: Option<String>,
+    #[serde(default, rename = "attachedToThreadId")]
+    attached_to_thread_id: Option<String>,
+    #[serde(default)]
+    ephemeral: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -67,7 +76,7 @@ struct ThreadListResponse {
     data: Vec<ThreadInfo>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct ProbeRecord {
     parent_thread_id: String,
     fork_thread_id: String,
@@ -79,13 +88,111 @@ struct ProbeRecord {
     duration_ms: u128,
     canary: String,
     output: String,
+    #[serde(default)]
+    probe_mode: String,
+    #[serde(default)]
+    sample_count: usize,
+    #[serde(default)]
+    fork_thread_ids: Vec<String>,
+    #[serde(default)]
+    probe_turn_ids: Vec<String>,
+    #[serde(default)]
+    canaries: Vec<String>,
+    #[serde(default)]
+    outputs: Vec<String>,
     analysis: Option<Analysis>,
     status: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeMode {
+    Partial,
+    Full,
+}
+
+impl ProbeMode {
+    fn samples(self) -> usize {
+        match self {
+            Self::Partial => 1,
+            Self::Full => 3,
+        }
+    }
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Partial => "partial",
+            Self::Full => "full",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProbeStage {
+    Idle,
+    Loading,
+    Preparing,
+    Compacting,
+    Forking,
+    Sampling,
+    Verifying,
+    Completed,
+    Failed,
+}
+
+impl ProbeStage {
+    fn label(self) -> &'static str {
+        match self {
+            Self::Idle => "idle",
+            Self::Loading => "loading",
+            Self::Preparing => "preparing",
+            Self::Compacting => "compacting",
+            Self::Forking => "forking",
+            Self::Sampling => "sampling",
+            Self::Verifying => "verifying",
+            Self::Completed => "completed",
+            Self::Failed => "failed",
+        }
+    }
+}
+
+#[derive(Debug, Clone)]
+struct ProbeProgress {
+    stage: ProbeStage,
+    current: usize,
+    total: usize,
+    number_count: usize,
+    output_chars: usize,
+    stream_line: String,
+    message: String,
+}
+
+#[derive(Debug, Clone)]
+struct PreviewMessage {
+    role: String,
+    text: String,
+}
+
+#[derive(Debug)]
+struct PreviewData {
+    messages: Vec<PreviewMessage>,
+    recent_probe: Option<ProbeRecord>,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SessionRow {
+    thread_index: usize,
+    depth: usize,
+    is_child: bool,
 }
 
 #[derive(Debug)]
 enum UiEvent {
     Threads(Result<Vec<ThreadInfo>, String>),
+    Preview {
+        thread_id: String,
+        result: Result<PreviewData, String>,
+    },
+    Progress(ProbeProgress),
     Probe(Result<ProbeRecord, String>),
 }
 
@@ -96,11 +203,25 @@ struct App {
     interval: Duration,
     history_path: PathBuf,
     threads: Vec<ThreadInfo>,
-    selected: usize,
+    selected_row: usize,
     parent: Option<ThreadInfo>,
     last_probe: Option<ProbeRecord>,
+    recent_probe: Option<ProbeRecord>,
+    preview_thread_id: Option<String>,
+    preview_messages: Vec<PreviewMessage>,
+    preview_loading: bool,
     status: String,
     busy: bool,
+    stage: ProbeStage,
+    progress_current: usize,
+    progress_total: usize,
+    progress_numbers: usize,
+    progress_output_chars: usize,
+    progress_stream: String,
+    progress_message: String,
+    progress_started: Option<Instant>,
+    spinner: usize,
+    probe_mode: ProbeMode,
     auto_probe: bool,
     next_probe: Option<Instant>,
     tx: Sender<UiEvent>,
@@ -117,11 +238,25 @@ impl App {
             interval: Duration::from_secs(args.interval_secs.max(1)),
             history_path: expand_home("~/.codex/codex-fingerprint/probes.jsonl".into()),
             threads: Vec::new(),
-            selected: 0,
+            selected_row: 0,
             parent: None,
             last_probe: None,
+            recent_probe: None,
+            preview_thread_id: None,
+            preview_messages: Vec::new(),
+            preview_loading: false,
             status: "Connecting to Codex app-server".into(),
             busy: false,
+            stage: ProbeStage::Loading,
+            progress_current: 0,
+            progress_total: 0,
+            progress_numbers: 0,
+            progress_output_chars: 0,
+            progress_stream: String::new(),
+            progress_message: String::new(),
+            progress_started: None,
+            spinner: 0,
+            probe_mode: ProbeMode::Partial,
             auto_probe: false,
             next_probe: None,
             tx,
@@ -134,6 +269,8 @@ impl App {
             return;
         }
         self.busy = true;
+        self.stage = ProbeStage::Loading;
+        self.progress_message = "loading session index".into();
         self.status = "Loading Codex sessions".into();
         let socket = self.socket.clone();
         let limit = self.session_limit;
@@ -144,7 +281,7 @@ impl App {
         });
     }
 
-    fn start_probe(&mut self) {
+    fn start_probe(&mut self, mode: ProbeMode) {
         let Some(parent) = self.parent.clone() else {
             self.status = "Select a parent session first".into();
             return;
@@ -152,12 +289,21 @@ impl App {
         if self.busy {
             return;
         }
+        self.probe_mode = mode;
         self.busy = true;
-        self.status = format!("Forking {}", short_id(&parent.id));
+        self.stage = ProbeStage::Preparing;
+        self.progress_current = 0;
+        self.progress_total = mode.samples();
+        self.progress_numbers = 0;
+        self.progress_output_chars = 0;
+        self.progress_stream.clear();
+        self.progress_message = format!("preparing {} probe", mode.label());
+        self.progress_started = Some(Instant::now());
+        self.status = format!("{} probe · {}", mode.label(), short_id(&parent.id));
         let socket = self.socket.clone();
         let tx = self.tx.clone();
         thread::spawn(move || {
-            let result = run_probe(&socket, &parent).map_err(|e| format!("{e:#}"));
+            let result = run_probe(&socket, &parent, mode, &tx).map_err(|e| format!("{e:#}"));
             let _ = tx.send(UiEvent::Probe(result));
         });
     }
@@ -188,8 +334,56 @@ impl App {
                 .is_some_and(|deadline| Instant::now() >= deadline)
         {
             self.next_probe = Some(Instant::now() + self.interval);
-            self.start_probe();
+            self.start_probe(self.probe_mode);
         }
+    }
+
+    fn spinner_tick(&mut self) {
+        self.spinner = self.spinner.wrapping_add(1);
+    }
+
+    fn session_rows(&self) -> Vec<SessionRow> {
+        build_session_rows(&self.threads)
+    }
+
+    fn selected_thread(&self) -> Option<&ThreadInfo> {
+        self.session_rows()
+            .get(self.selected_row)
+            .and_then(|row| self.threads.get(row.thread_index))
+    }
+
+    fn move_selection(&mut self, delta: isize) {
+        let row_count = self.session_rows().len();
+        if row_count == 0 {
+            self.selected_row = 0;
+            return;
+        }
+        let current = self.selected_row as isize;
+        self.selected_row = current
+            .saturating_add(delta)
+            .clamp(0, row_count.saturating_sub(1) as isize) as usize;
+    }
+
+    fn ensure_preview(&mut self) {
+        let Some(thread) = self.selected_thread().cloned() else {
+            return;
+        };
+        if self.preview_thread_id.as_deref() == Some(thread.id.as_str()) {
+            return;
+        }
+        self.preview_thread_id = Some(thread.id.clone());
+        self.preview_messages.clear();
+        self.recent_probe = None;
+        self.preview_loading = true;
+        let history_path = self.history_path.clone();
+        let tx = self.tx.clone();
+        thread::spawn(move || {
+            let result = load_preview(&thread, &history_path).map_err(|e| format!("{e:#}"));
+            let _ = tx.send(UiEvent::Preview {
+                thread_id: thread.id,
+                result,
+            });
+        });
     }
 
     fn poll_events(&mut self) {
@@ -197,6 +391,7 @@ impl App {
             match event {
                 UiEvent::Threads(result) => {
                     self.busy = false;
+                    self.stage = ProbeStage::Idle;
                     match result {
                         Ok(threads) => {
                             self.threads = threads;
@@ -204,7 +399,6 @@ impl App {
                                 let explicit_index = if let Some(index) =
                                     self.threads.iter().position(|item| &item.id == thread_id)
                                 {
-                                    self.selected = index;
                                     index
                                 } else {
                                     self.threads.insert(
@@ -215,38 +409,76 @@ impl App {
                                             name: Some("Explicit parent thread".into()),
                                             model: None,
                                             path: None,
+                                            parent_thread_id: None,
+                                            forked_from_id: None,
+                                            attached_to_thread_id: None,
+                                            ephemeral: false,
                                         },
                                     );
-                                    self.selected = 0;
                                     0
                                 };
                                 self.parent = self.threads.get(explicit_index).cloned();
                             }
-                            if self.selected >= self.threads.len() {
-                                self.selected = self.threads.len().saturating_sub(1);
+                            let rows = self.session_rows();
+                            if let Some(thread_id) = &self.explicit_thread {
+                                if let Some(row) = rows.iter().position(|row| {
+                                    self.threads
+                                        .get(row.thread_index)
+                                        .is_some_and(|thread| &thread.id == thread_id)
+                                }) {
+                                    self.selected_row = row;
+                                }
+                            } else if self.selected_row >= rows.len() {
+                                self.selected_row = rows.len().saturating_sub(1);
                             }
                             self.status = format!("{} sessions loaded", self.threads.len());
                         }
-                        Err(error) => self.status = error,
+                        Err(error) => {
+                            self.stage = ProbeStage::Failed;
+                            self.status = error;
+                        }
                     }
+                }
+                UiEvent::Preview { thread_id, result } => {
+                    if self.preview_thread_id.as_deref() != Some(thread_id.as_str()) {
+                        continue;
+                    }
+                    self.preview_loading = false;
+                    match result {
+                        Ok(data) => {
+                            self.preview_messages = data.messages;
+                            self.recent_probe = data.recent_probe;
+                        }
+                        Err(error) => self.status = format!("Preview: {error}"),
+                    }
+                }
+                UiEvent::Progress(progress) => {
+                    self.stage = progress.stage;
+                    self.progress_current = progress.current;
+                    self.progress_total = progress.total;
+                    self.progress_numbers = progress.number_count;
+                    self.progress_output_chars = progress.output_chars;
+                    self.progress_stream = progress.stream_line;
+                    self.progress_message = progress.message;
                 }
                 UiEvent::Probe(result) => {
                     self.busy = false;
                     match result {
                         Ok(record) => {
+                            self.stage = ProbeStage::Completed;
                             self.status = format!("Probe completed: {}", record.status);
                             let _ = persist_probe(&self.history_path, &record);
-                            self.last_probe = Some(record);
+                            self.last_probe = Some(record.clone());
+                            self.recent_probe = Some(record);
                         }
-                        Err(error) => self.status = error,
+                        Err(error) => {
+                            self.stage = ProbeStage::Failed;
+                            self.status = error;
+                        }
                     }
                 }
             }
         }
-    }
-
-    fn selected_thread(&self) -> Option<&ThreadInfo> {
-        self.threads.get(self.selected)
     }
 
     fn select_parent(&mut self) {
@@ -278,7 +510,9 @@ fn main() -> Result<()> {
 
 fn run_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App) -> Result<()> {
     loop {
+        app.spinner_tick();
         app.poll_events();
+        app.ensure_preview();
         app.maybe_start_auto_probe();
         terminal.draw(|frame| draw(frame, app))?;
 
@@ -290,16 +524,15 @@ fn run_tui(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>, app: &mut App)
                 match key.code {
                     KeyCode::Char('q') | KeyCode::Esc => break,
                     KeyCode::Down | KeyCode::Char('j') => {
-                        if !app.threads.is_empty() {
-                            app.selected = (app.selected + 1).min(app.threads.len() - 1);
-                        }
+                        app.move_selection(1);
                     }
                     KeyCode::Up | KeyCode::Char('k') => {
-                        app.selected = app.selected.saturating_sub(1);
+                        app.move_selection(-1);
                     }
                     KeyCode::Enter => app.select_parent(),
                     KeyCode::Char('r') => app.start_reload(),
-                    KeyCode::Char('p') => app.start_probe(),
+                    KeyCode::Char('p') => app.start_probe(ProbeMode::Partial),
+                    KeyCode::Char('P') => app.start_probe(ProbeMode::Full),
                     KeyCode::Char('a') => app.toggle_auto_probe(),
                     _ => {}
                 }
@@ -313,134 +546,427 @@ fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let areas = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(3),
-            Constraint::Min(8),
-            Constraint::Length(8),
+            Constraint::Length(5),
+            Constraint::Min(10),
+            Constraint::Length(2),
         ])
         .split(frame.area());
 
-    let header = Paragraph::new(Line::from(vec![
+    let monitor_block = Block::default()
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
+        .title(Span::styled(
+            " Monitor ",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ));
+    let monitor_inner = monitor_block.inner(areas[0]);
+    frame.render_widget(monitor_block, areas[0]);
+    let monitor_rows = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(1),
+            Constraint::Length(1),
+            Constraint::Min(1),
+        ])
+        .split(monitor_inner);
+
+    let stage_style = Style::default()
+        .fg(stage_color(app.stage))
+        .add_modifier(Modifier::BOLD);
+    let monitor_line = Line::from(vec![
         Span::styled(
-            "Codex Fingerprint TUI",
+            "CFP",
             Style::default()
                 .fg(Color::Cyan)
                 .add_modifier(Modifier::BOLD),
         ),
         Span::raw("  "),
-        Span::styled(
-            if app.busy { "BUSY" } else { "IDLE" },
-            Style::default().fg(if app.busy {
-                Color::Yellow
-            } else {
-                Color::Green
-            }),
-        ),
+        Span::styled(spinner_glyph(app.spinner), stage_style),
+        Span::raw(" "),
+        Span::styled(app.stage.label(), stage_style),
         Span::raw("  "),
-        Span::raw(&app.status),
-    ]))
-    .block(Block::default().borders(Borders::ALL).title("Monitor"));
-    frame.render_widget(header, areas[0]);
+        Span::styled(progress_label(app), Style::default().fg(Color::White)),
+        Span::raw("  "),
+        Span::styled(
+            format!(
+                "{} nums · {} chars",
+                app.progress_numbers, app.progress_output_chars
+            ),
+            Style::default().fg(Color::LightBlue),
+        ),
+    ]);
+    frame.render_widget(Paragraph::new(monitor_line), monitor_rows[0]);
+
+    let gauge = Gauge::default()
+        .gauge_style(
+            Style::default()
+                .fg(stage_color(app.stage))
+                .bg(Color::Rgb(25, 31, 48)),
+        )
+        .ratio(progress_ratio(app))
+        .label(format!("{}%", (progress_ratio(app) * 100.0).round() as u16));
+    frame.render_widget(gauge, monitor_rows[1]);
+
+    let stream = if app.progress_stream.is_empty() {
+        format!("{}  ·  {}", app.progress_message, app.status)
+    } else {
+        format!("{}  ·  {}", app.progress_stream, app.progress_message)
+    };
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("stream ", Style::default().fg(Color::DarkGray)),
+            Span::styled(stream, Style::default().fg(Color::Gray)),
+        ]))
+        .wrap(Wrap { trim: true }),
+        monitor_rows[2],
+    );
 
     let body = Layout::default()
         .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(55), Constraint::Percentage(45)])
+        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
         .split(areas[1]);
 
-    let items = app
-        .threads
+    let rows = app.session_rows();
+    let items = rows
         .iter()
-        .map(|thread| {
+        .map(|row| {
+            let thread = &app.threads[row.thread_index];
             let title = thread
                 .name
                 .as_deref()
                 .or_else(|| (!thread.preview.is_empty()).then_some(thread.preview.as_str()))
                 .unwrap_or("untitled");
+            let tree_prefix = if row.depth == 0 {
+                "".to_string()
+            } else {
+                format!(
+                    "{}{} ",
+                    "  ".repeat(row.depth.saturating_sub(1)),
+                    if row.is_child { "└─" } else { "├─" }
+                )
+            };
+            let branch = if thread.ephemeral {
+                "ephemeral"
+            } else if row.is_child {
+                "side"
+            } else {
+                "root"
+            };
             ListItem::new(vec![
-                Line::from(Span::styled(title, Style::default().fg(Color::White))),
-                Line::from(Span::styled(
-                    format!(
-                        "{}  {}",
-                        short_id(&thread.id),
-                        thread.model.as_deref().unwrap_or("unknown")
+                Line::from(vec![
+                    Span::styled(tree_prefix, Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        title,
+                        Style::default()
+                            .fg(model_color(thread.model.as_deref().unwrap_or("")))
+                            .add_modifier(Modifier::BOLD),
                     ),
-                    Style::default().fg(Color::DarkGray),
-                )),
+                ]),
+                Line::from(vec![
+                    Span::raw("  "),
+                    Span::styled(short_id(&thread.id), Style::default().fg(Color::DarkGray)),
+                    Span::raw("  "),
+                    Span::styled(branch, Style::default().fg(Color::Rgb(130, 145, 175))),
+                    Span::raw("  "),
+                    Span::styled(
+                        thread.model.as_deref().unwrap_or("unknown"),
+                        Style::default().fg(Color::Gray),
+                    ),
+                ]),
             ])
         })
         .collect::<Vec<_>>();
 
     let mut state = ListState::default();
-    if !app.threads.is_empty() {
-        state.select(Some(app.selected));
+    if !rows.is_empty() {
+        state.select(Some(app.selected_row));
     }
     let list = List::new(items)
         .block(
             Block::default()
                 .borders(Borders::ALL)
-                .title("Codex sessions"),
+                .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
+                .title(format!(" Sessions · {} ", rows.len())),
         )
-        .highlight_style(Style::default().bg(Color::Blue).fg(Color::White))
+        .highlight_style(Style::default().bg(Color::Rgb(25, 55, 95)).fg(Color::White))
         .highlight_symbol("▸ ");
     frame.render_stateful_widget(list, body[0], &mut state);
 
-    let parent = app
-        .parent
-        .as_ref()
+    let right = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([Constraint::Percentage(52), Constraint::Min(8)])
+        .split(body[1]);
+
+    let preview_title = app
+        .selected_thread()
         .map(|thread| {
             let title = thread
                 .name
                 .as_deref()
                 .or_else(|| (!thread.preview.is_empty()).then_some(thread.preview.as_str()))
                 .unwrap_or("untitled");
-            format!(
-                "{}\n{}\n{}",
-                title,
-                thread.id,
-                thread.model.as_deref().unwrap_or("unknown")
-            )
+            format!(" Session preview · {} ", truncate(title, 34))
         })
-        .unwrap_or_else(|| "No parent selected\n\nPress Enter on a session".into());
-
-    let probe = app
-        .last_probe
-        .as_ref()
-        .map(format_probe)
-        .unwrap_or_else(|| "No probe yet\n\nPress p to run a fingerprint probe".into());
-
-    let details = Paragraph::new(format!("Parent\n{}\n\nLast probe\n{}", parent, probe))
-        .block(Block::default().borders(Borders::ALL).title("Probe"))
+        .unwrap_or_else(|| " Session preview ".into());
+    let mut preview_lines = Vec::new();
+    if app.preview_loading {
+        preview_lines.push(Line::from(vec![
+            Span::styled(
+                spinner_glyph(app.spinner),
+                Style::default().fg(Color::Yellow),
+            ),
+            Span::raw(" loading recent messages..."),
+        ]));
+    } else if app.preview_messages.is_empty() {
+        preview_lines.push(Line::from(Span::styled(
+            "No recent messages available",
+            Style::default().fg(Color::DarkGray),
+        )));
+    } else {
+        for message in &app.preview_messages {
+            let role_color = if message.role == "assistant" {
+                Color::Cyan
+            } else {
+                Color::Green
+            };
+            preview_lines.push(Line::from(vec![
+                Span::styled(
+                    format!(
+                        "{} ",
+                        if message.role == "assistant" {
+                            "AI"
+                        } else {
+                            "YOU"
+                        }
+                    ),
+                    Style::default().fg(role_color).add_modifier(Modifier::BOLD),
+                ),
+                Span::styled(&message.text, Style::default().fg(Color::Gray)),
+            ]));
+        }
+    }
+    let preview = Paragraph::new(preview_lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
+                .title(preview_title),
+        )
         .wrap(Wrap { trim: true });
-    frame.render_widget(details, body[1]);
+    frame.render_widget(preview, right[0]);
 
-    let footer = Paragraph::new(format!(
-        "j/k move  Enter select  p probe  a auto ({})  r reload  q quit",
-        if app.auto_probe { "on" } else { "off" }
-    ))
-    .block(Block::default().borders(Borders::ALL).title("Keys"));
-    frame.render_widget(footer, areas[2]);
+    let result = app.recent_probe.as_ref().or(app.last_probe.as_ref());
+    let result_lines = render_result_lines(result, app.spinner);
+    let result_block = Paragraph::new(result_lines)
+        .block(
+            Block::default()
+                .borders(Borders::ALL)
+                .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
+                .title(" Latest probe · confidence rank "),
+        )
+        .wrap(Wrap { trim: true });
+    frame.render_widget(result_block, right[1]);
+
+    let footer = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(65), Constraint::Percentage(35)])
+        .split(areas[2]);
+    frame.render_widget(
+        Paragraph::new(Line::from(vec![
+            Span::styled("status ", Style::default().fg(Color::DarkGray)),
+            Span::styled(&app.status, Style::default().fg(Color::Gray)),
+        ])),
+        footer[0],
+    );
+    frame.render_widget(
+        Paragraph::new("↑↓ move · Enter parent · p partial · P full · a auto · r reload · q quit")
+            .alignment(Alignment::Right)
+            .style(Style::default().fg(Color::DarkGray)),
+        footer[1],
+    );
 }
 
-fn format_probe(record: &ProbeRecord) -> String {
-    let prediction = record
-        .analysis
-        .as_ref()
-        .map(|a| a.prediction_name.clone())
-        .unwrap_or_else(|| "unscored".into());
-    let probability = record
-        .analysis
-        .as_ref()
-        .and_then(|a| a.probability)
-        .map(|value| format!("{value:.3}"))
-        .unwrap_or_else(|| "n/a".into());
+fn progress_ratio(app: &App) -> f64 {
+    match app.stage {
+        ProbeStage::Idle | ProbeStage::Loading => 0.04,
+        ProbeStage::Preparing => 0.16,
+        ProbeStage::Compacting => 0.28,
+        ProbeStage::Forking => {
+            if app.progress_total == 0 {
+                0.25
+            } else {
+                0.20 + 0.40 * (app.progress_current as f64 / app.progress_total as f64)
+            }
+        }
+        ProbeStage::Sampling => {
+            if app.progress_total == 0 {
+                0.65
+            } else {
+                0.60 + 0.27 * (app.progress_current as f64 / app.progress_total as f64)
+            }
+        }
+        ProbeStage::Verifying => 0.93,
+        ProbeStage::Completed => 1.0,
+        ProbeStage::Failed => 1.0,
+    }
+}
 
-    format!(
-        "status: {}\nmodel: {}\nprobability: {}\nduration: {} ms\noutput: {}",
-        record.status,
-        prediction,
-        probability,
-        record.duration_ms,
-        record.output.lines().next().unwrap_or("")
-    )
+fn progress_label(app: &App) -> String {
+    match app.stage {
+        ProbeStage::Compacting
+        | ProbeStage::Forking
+        | ProbeStage::Sampling
+        | ProbeStage::Verifying => {
+            format!(
+                "{} {}/{}",
+                app.stage.label(),
+                if app.stage == ProbeStage::Compacting {
+                    0
+                } else {
+                    app.progress_current
+                },
+                app.progress_total
+            )
+        }
+        _ => app.stage.label().into(),
+    }
+}
+
+fn spinner_glyph(index: usize) -> &'static str {
+    ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"][index % 10]
+}
+
+fn stage_color(stage: ProbeStage) -> Color {
+    match stage {
+        ProbeStage::Failed => Color::Red,
+        ProbeStage::Completed => Color::Green,
+        ProbeStage::Verifying => Color::Magenta,
+        ProbeStage::Compacting => Color::Blue,
+        ProbeStage::Forking => Color::Yellow,
+        ProbeStage::Sampling => Color::Cyan,
+        _ => Color::LightBlue,
+    }
+}
+
+fn model_color(model: &str) -> Color {
+    let value = model.to_ascii_lowercase();
+    if value.contains("gpt") {
+        Color::Cyan
+    } else if value.contains("claude") {
+        Color::Magenta
+    } else if value.contains("gemini") {
+        Color::Yellow
+    } else if value.contains("deepseek") {
+        Color::Green
+    } else {
+        Color::LightBlue
+    }
+}
+
+fn model_logo(model: &str, frame: usize) -> &'static str {
+    let value = model.to_ascii_lowercase();
+    if value.contains("gpt") {
+        ["◉", "◎", "◉", "●"][frame % 4]
+    } else if value.contains("claude") {
+        ["✦", "✧", "✦", "✧"][frame % 4]
+    } else if value.contains("gemini") {
+        ["◇", "◆", "◇", "◆"][frame % 4]
+    } else if value.contains("deepseek") {
+        ["◈", "◇", "◈", "◇"][frame % 4]
+    } else {
+        ["●", "○", "●", "○"][frame % 4]
+    }
+}
+
+fn render_result_lines(record: Option<&ProbeRecord>, spinner: usize) -> Vec<Line<'static>> {
+    let Some(record) = record else {
+        return vec![
+            Line::from(Span::styled(
+                "No probe yet",
+                Style::default().fg(Color::DarkGray),
+            )),
+            Line::from("Press p for partial or P for full fingerprinting"),
+        ];
+    };
+    let analysis = record.analysis.as_ref();
+    let prediction = analysis
+        .map(|item| item.prediction_name.clone())
+        .unwrap_or_else(|| "unscored".into());
+    let confidence = analysis
+        .and_then(|item| item.probability)
+        .map(|value| format!("{value:.1}%", value = value * 100.0))
+        .unwrap_or_else(|| "partial / n/a".into());
+    let used = analysis.map(|item| item.used_outputs).unwrap_or(0);
+    let total = record.sample_count.max(record.outputs.len()).max(1);
+    let mode = if record.probe_mode.is_empty() {
+        "partial"
+    } else {
+        record.probe_mode.as_str()
+    };
+    let mut lines = vec![Line::from(vec![
+        Span::styled(
+            model_logo(&prediction, spinner),
+            Style::default().fg(model_color(&prediction)),
+        ),
+        Span::raw(" "),
+        Span::styled(
+            prediction,
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
+        ),
+        Span::raw("  "),
+        Span::styled(confidence, Style::default().fg(Color::Green)),
+        Span::raw("  "),
+        Span::styled(
+            format!("{}/{} samples · {}", used, total, mode),
+            Style::default().fg(Color::Gray),
+        ),
+    ])];
+    if let Some(analysis) = analysis {
+        let max_score = analysis
+            .results
+            .first()
+            .map(|item| item.score)
+            .unwrap_or(1.0)
+            .max(0.001);
+        for (rank, item) in analysis.results.iter().take(5).enumerate() {
+            let width = ((item.score.max(0.0) / max_score) * 14.0).round() as usize;
+            lines.push(Line::from(vec![
+                Span::styled(
+                    format!("#{:<2} ", rank + 1),
+                    Style::default().fg(Color::DarkGray),
+                ),
+                Span::styled(
+                    format!("{:<22}", truncate(&item.display_name, 22)),
+                    Style::default().fg(model_color(&item.model)),
+                ),
+                Span::styled(
+                    "█".repeat(width),
+                    Style::default().fg(model_color(&item.model)),
+                ),
+                Span::styled(
+                    format!(" {:.2}", item.score),
+                    Style::default().fg(Color::Gray),
+                ),
+            ]));
+        }
+        lines.push(Line::from(Span::styled(
+            format!("evidence · {}", analysis.evidence.reason),
+            Style::default().fg(Color::DarkGray),
+        )));
+    }
+    lines.push(Line::from(Span::styled(
+        format!(
+            "{} ms · {}",
+            record.duration_ms,
+            truncate(record.output.lines().next().unwrap_or(""), 90)
+        ),
+        Style::default().fg(Color::DarkGray),
+    )));
+    lines
 }
 
 fn expand_home(value: String) -> PathBuf {
@@ -454,6 +980,194 @@ fn expand_home(value: String) -> PathBuf {
 
 fn short_id(value: &str) -> String {
     value.chars().take(8).collect()
+}
+
+fn truncate(value: &str, max_chars: usize) -> String {
+    let compact = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut output = compact.chars().take(max_chars).collect::<String>();
+    if compact.chars().count() > max_chars {
+        output.push('…');
+    }
+    output
+}
+
+fn thread_parent_id(thread: &ThreadInfo) -> Option<&str> {
+    thread
+        .parent_thread_id
+        .as_deref()
+        .or(thread.forked_from_id.as_deref())
+        .or(thread.attached_to_thread_id.as_deref())
+}
+
+fn build_session_rows(threads: &[ThreadInfo]) -> Vec<SessionRow> {
+    let ids = threads
+        .iter()
+        .enumerate()
+        .map(|(index, thread)| (thread.id.as_str(), index))
+        .collect::<HashMap<_, _>>();
+    let mut children: HashMap<String, Vec<usize>> = HashMap::new();
+    for (index, thread) in threads.iter().enumerate() {
+        if let Some(parent) = thread_parent_id(thread) {
+            if ids.contains_key(parent) {
+                children.entry(parent.to_owned()).or_default().push(index);
+            }
+        }
+    }
+    let mut rows = Vec::with_capacity(threads.len());
+    let mut visited = HashSet::new();
+    for (index, thread) in threads.iter().enumerate() {
+        let parent_is_visible =
+            thread_parent_id(thread).is_some_and(|parent| ids.contains_key(parent));
+        if !parent_is_visible {
+            append_session_rows_recursive(
+                index,
+                0,
+                false,
+                threads,
+                &children,
+                &mut visited,
+                &mut rows,
+            );
+        }
+    }
+    for index in 0..threads.len() {
+        if !visited.contains(&index) {
+            append_session_rows_recursive(
+                index,
+                0,
+                false,
+                threads,
+                &children,
+                &mut visited,
+                &mut rows,
+            );
+        }
+    }
+    rows
+}
+
+fn append_session_rows_recursive(
+    index: usize,
+    depth: usize,
+    is_child: bool,
+    threads: &[ThreadInfo],
+    children: &HashMap<String, Vec<usize>>,
+    visited: &mut HashSet<usize>,
+    rows: &mut Vec<SessionRow>,
+) {
+    if !visited.insert(index) {
+        return;
+    }
+    rows.push(SessionRow {
+        thread_index: index,
+        depth,
+        is_child,
+    });
+    if let Some(child_indexes) = children.get(&threads[index].id) {
+        for &child in child_indexes {
+            append_session_rows_recursive(child, depth + 1, true, threads, children, visited, rows);
+        }
+    }
+}
+
+fn message_from_rollout_record(value: &Value) -> Option<PreviewMessage> {
+    let payload = value.get("payload")?;
+    let message = if payload.get("type").and_then(Value::as_str) == Some("message") {
+        payload
+    } else if payload.get("type").and_then(Value::as_str) == Some("item_completed") {
+        payload.get("item")?
+    } else {
+        return None;
+    };
+    let role = message
+        .get("role")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| match message.get("type").and_then(Value::as_str) {
+            Some("AgentMessage") | Some("agentMessage") => Some("assistant".into()),
+            Some("UserMessage") | Some("userMessage") => Some("user".into()),
+            _ => None,
+        })?;
+    if role != "user" && role != "assistant" {
+        return None;
+    }
+    let text = message
+        .get("text")
+        .and_then(Value::as_str)
+        .map(str::to_owned)
+        .or_else(|| message.get("content").map(value_text))?;
+    let text = truncate(&text, 240);
+    if text.is_empty() {
+        return None;
+    }
+    Some(PreviewMessage { role, text })
+}
+
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        Value::Array(items) => items.iter().map(value_text).collect::<Vec<_>>().join(" "),
+        Value::Object(object) => {
+            if let Some(text) = object.get("text").and_then(Value::as_str) {
+                text.into()
+            } else if let Some(content) = object.get("content") {
+                value_text(content)
+            } else {
+                String::new()
+            }
+        }
+        _ => String::new(),
+    }
+}
+
+fn load_preview(thread: &ThreadInfo, history_path: &PathBuf) -> Result<PreviewData> {
+    let mut messages = Vec::new();
+    let rollout_path = thread.path.clone().or_else(|| {
+        let codex_home = expand_home("~/.codex".into());
+        find_latest_rollout_path(&codex_home, &thread.id).ok()
+    });
+    if let Some(path) = rollout_path {
+        if path.is_file() {
+            let file = fs::File::open(path)?;
+            for line in BufReader::new(file).lines() {
+                let line = line?;
+                if let Ok(value) = serde_json::from_str::<Value>(&line) {
+                    if let Some(message) = message_from_rollout_record(&value) {
+                        if messages.last().is_some_and(|previous: &PreviewMessage| {
+                            previous.role == message.role && previous.text == message.text
+                        }) {
+                            continue;
+                        }
+                        messages.push(message);
+                        if messages.len() > 8 {
+                            messages.remove(0);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let recent_probe = latest_probe_for(history_path, &thread.id)?;
+    Ok(PreviewData {
+        messages,
+        recent_probe,
+    })
+}
+
+fn latest_probe_for(path: &PathBuf, thread_id: &str) -> Result<Option<ProbeRecord>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let mut latest = None;
+    for line in BufReader::new(fs::File::open(path)?).lines() {
+        let line = line?;
+        if let Ok(record) = serde_json::from_str::<ProbeRecord>(&line) {
+            if record.parent_thread_id == thread_id {
+                latest = Some(record);
+            }
+        }
+    }
+    Ok(latest)
 }
 
 fn persist_probe(path: &PathBuf, record: &ProbeRecord) -> Result<()> {
@@ -559,12 +1273,37 @@ fn load_threads(socket_path: &PathBuf, limit: usize) -> Result<Vec<ThreadInfo>> 
     Ok(response.data)
 }
 
-fn run_probe(_socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord> {
+fn run_probe(
+    _socket_path: &PathBuf,
+    parent: &ThreadInfo,
+    mode: ProbeMode,
+    tx: &Sender<UiEvent>,
+) -> Result<ProbeRecord> {
     let started = Instant::now();
+    send_progress(
+        tx,
+        ProbeStage::Preparing,
+        0,
+        mode.samples(),
+        0,
+        0,
+        "",
+        "copying session context and tools",
+    );
     let snapshot = SnapshotServer::start(parent)?;
     let mut socket = ws_connect(&snapshot.socket_path)?;
     initialize(&mut socket)?;
 
+    send_progress(
+        tx,
+        ProbeStage::Compacting,
+        0,
+        mode.samples(),
+        0,
+        0,
+        "",
+        "restoring paginated context",
+    );
     rpc(
         &mut socket,
         2,
@@ -576,44 +1315,151 @@ fn run_probe(_socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord>
         }),
     )?;
 
-    let fork_params = json!({
-        "threadId": parent.id,
-        "experimentalPredictionMode": true,
-        "ephemeral": true,
-        "excludeTurns": true
-    });
-    let fork = rpc(&mut socket, 3, "thread/fork", fork_params).map_err(|error| {
-        anyhow!(
-            "strict prediction fork failed for {}: {error:#}",
-            short_id(&parent.id)
+    let challenges = generate_challenges(mode.samples())?;
+    let mut fork_thread_ids = Vec::with_capacity(challenges.len());
+    let mut probe_turn_ids = Vec::with_capacity(challenges.len());
+    let mut outputs = Vec::with_capacity(challenges.len());
+    let mut canaries = Vec::with_capacity(challenges.len());
+    for (index, challenge) in challenges.iter().enumerate() {
+        let current = index + 1;
+        send_progress(
+            tx,
+            ProbeStage::Forking,
+            current,
+            challenges.len(),
+            0,
+            0,
+            "",
+            &format!("creating prediction fork {current}/{}", challenges.len()),
+        );
+        let fork = rpc(
+            &mut socket,
+            3 + (index as u64 * 2),
+            "thread/fork",
+            json!({
+                "threadId": parent.id,
+                "experimentalPredictionMode": true,
+                "ephemeral": true,
+                "excludeTurns": true
+            }),
         )
-    })?;
-    let fork_thread_id = fork
-        .pointer("/thread/id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("fork response has no thread id"))?
-        .to_string();
+        .map_err(|error| {
+            anyhow!(
+                "strict prediction fork failed for {}: {error:#}",
+                short_id(&parent.id)
+            )
+        })?;
+        let fork_thread_id = fork
+            .pointer("/thread/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("fork response has no thread id"))?
+            .to_string();
+        fork_thread_ids.push(fork_thread_id.clone());
+        canaries.push(challenge.prompt.clone());
 
-    let challenge = generate_challenges(1)?
-        .into_iter()
-        .next()
-        .ok_or_else(|| anyhow!("lmfpd returned no challenge"))?;
+        let turn = rpc(
+            &mut socket,
+            4 + (index as u64 * 2),
+            "turn/start",
+            json!({
+                "threadId": fork_thread_id,
+                "input": [{"type": "text", "text": challenge.prompt}]
+            }),
+        )?;
+        let turn_id = turn
+            .pointer("/turn/id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| anyhow!("turn response has no turn id"))?
+            .to_string();
+        probe_turn_ids.push(turn_id);
+        let output = collect_turn_output(&mut socket, tx, current, challenges.len())?;
+        if output.is_empty() {
+            return Err(anyhow!("probe completed without an agent message"));
+        }
+        outputs.push(output);
+    }
 
-    let turn = rpc(
-        &mut socket,
-        4,
-        "turn/start",
-        json!({
-            "threadId": fork_thread_id,
-            "input": [{"type": "text", "text": challenge.prompt}]
-        }),
-    )?;
-    let turn_id = turn
-        .pointer("/turn/id")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("turn response has no turn id"))?
-        .to_string();
+    let detector = Detector::load(&LoadOptions::default()).context("load lmfpd reference bank")?;
+    send_progress(
+        tx,
+        ProbeStage::Verifying,
+        challenges.len(),
+        challenges.len(),
+        outputs.iter().map(|output| count_numbers(output)).sum(),
+        outputs.iter().map(String::len).sum(),
+        outputs
+            .last()
+            .and_then(|output| output.lines().last())
+            .unwrap_or(""),
+        "scoring confidence and ranking",
+    );
+    let analysis_outputs = outputs
+        .iter()
+        .zip(&challenges)
+        .map(|(text, challenge)| Output {
+            text: text.clone(),
+            expected_count: challenge.expected_count,
+        })
+        .collect::<Vec<_>>();
+    let analysis = detector
+        .analyze(&analysis_outputs, mode == ProbeMode::Full)
+        .ok();
 
+    Ok(ProbeRecord {
+        parent_thread_id: parent.id.clone(),
+        fork_thread_id: fork_thread_ids.first().cloned().unwrap_or_default(),
+        probe_turn_id: probe_turn_ids.first().cloned().unwrap_or_default(),
+        challenge_id: challenges
+            .first()
+            .map(|challenge| challenge.id.clone())
+            .unwrap_or_default(),
+        expected_count: challenges
+            .first()
+            .map(|challenge| challenge.expected_count)
+            .unwrap_or_default(),
+        fork_mode: "prediction".into(),
+        request_equivalence: "verified_by_prediction_mode".into(),
+        duration_ms: started.elapsed().as_millis(),
+        canary: canaries.first().cloned().unwrap_or_default(),
+        output: outputs.join("\n--- sample ---\n"),
+        probe_mode: mode.label().into(),
+        sample_count: outputs.len(),
+        fork_thread_ids,
+        probe_turn_ids,
+        canaries,
+        outputs,
+        analysis,
+        status: "completed".into(),
+    })
+}
+
+fn send_progress(
+    tx: &Sender<UiEvent>,
+    stage: ProbeStage,
+    current: usize,
+    total: usize,
+    number_count: usize,
+    output_chars: usize,
+    stream_line: &str,
+    message: &str,
+) {
+    let _ = tx.send(UiEvent::Progress(ProbeProgress {
+        stage,
+        current,
+        total,
+        number_count,
+        output_chars,
+        stream_line: truncate(stream_line, 120),
+        message: message.into(),
+    }));
+}
+
+fn collect_turn_output(
+    socket: &mut WebSocket<UnixStream>,
+    tx: &Sender<UiEvent>,
+    current: usize,
+    total: usize,
+) -> Result<String> {
     let deadline = Instant::now() + Duration::from_secs(180);
     let mut output = String::new();
     while Instant::now() < deadline {
@@ -622,54 +1468,71 @@ fn run_probe(_socket_path: &PathBuf, parent: &ThreadInfo) -> Result<ProbeRecord>
             continue;
         };
         let value: Value = serde_json::from_str(&text)?;
-        let method = value.get("method").and_then(Value::as_str);
-        if method == Some("item/completed") {
+        let method = value
+            .get("method")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        if method.contains("delta") {
+            if let Some(delta) = value
+                .pointer("/params/delta")
+                .and_then(Value::as_str)
+                .or_else(|| value.pointer("/params/text").and_then(Value::as_str))
+            {
+                output.push_str(delta);
+                send_progress(
+                    tx,
+                    ProbeStage::Sampling,
+                    current,
+                    total,
+                    count_numbers(&output),
+                    output.len(),
+                    output.lines().last().unwrap_or(""),
+                    &format!("streaming sample {current}/{total}"),
+                );
+            }
+        }
+        if method == "item/completed" {
             let item = value
                 .pointer("/params/item")
                 .cloned()
                 .unwrap_or(Value::Null);
             if item.get("type").and_then(Value::as_str) == Some("agentMessage") {
-                output = item
-                    .get("text")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
+                if let Some(text) = item.get("text").and_then(Value::as_str) {
+                    output = text.to_owned();
+                }
             }
         }
-        if method == Some("turn/completed") {
+        if method == "turn/completed" {
+            send_progress(
+                tx,
+                ProbeStage::Sampling,
+                current,
+                total,
+                count_numbers(&output),
+                output.len(),
+                output.lines().last().unwrap_or(""),
+                &format!("sample {current}/{total} completed"),
+            );
             break;
         }
     }
+    Ok(output)
+}
 
-    if output.is_empty() {
-        return Err(anyhow!("probe completed without an agent message"));
+fn count_numbers(text: &str) -> usize {
+    let mut count = 0;
+    let mut in_number = false;
+    for character in text.chars() {
+        if character.is_ascii_digit() {
+            if !in_number {
+                count += 1;
+                in_number = true;
+            }
+        } else {
+            in_number = false;
+        }
     }
-
-    let detector = Detector::load(&LoadOptions::default()).context("load lmfpd reference bank")?;
-    let analysis = detector
-        .analyze(
-            &[Output {
-                text: output.clone(),
-                expected_count: challenge.expected_count,
-            }],
-            false,
-        )
-        .ok();
-
-    Ok(ProbeRecord {
-        parent_thread_id: parent.id.clone(),
-        fork_thread_id,
-        probe_turn_id: turn_id,
-        challenge_id: challenge.id,
-        expected_count: challenge.expected_count,
-        fork_mode: "prediction".into(),
-        request_equivalence: "verified_by_prediction_mode".into(),
-        duration_ms: started.elapsed().as_millis(),
-        canary: challenge.prompt,
-        output,
-        analysis,
-        status: "completed".into(),
-    })
+    count
 }
 
 struct SnapshotServer {
