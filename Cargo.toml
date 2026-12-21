@@ -1,9 +1,9 @@
 [package]
-name = "codex-fingerprint-tui"
+name = "stop-fucking-downgrading-codex"
 version = "0.1.0"
 edition = "2024"
 license = "MIT"
-description = "TUI for monitoring Codex model fingerprints through prediction forks"
+description = "TUI for detecting silent Codex model downgrades through prediction forks"
 
 [dependencies]
 anyhow = "1.0"

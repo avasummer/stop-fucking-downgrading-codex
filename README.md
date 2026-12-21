@@ -1,4 +1,4 @@
-# codex-fingerprint-tui
+# stop-fucking-downgrading-codex
 
 A local TUI for checking whether a running Codex session still behaves like its expected model.
 

@@ -867,7 +867,7 @@ fn main() -> Result<()> {
     save_config(&app.config)?;
     if exit_mode == ExitMode::Background {
         eprintln!(
-            "Codex Fingerprint TUI is resident in the background. Monitored sessions remain active."
+            "stop-fucking-downgrading-codex is resident in the background. Monitored sessions remain active."
         );
         run_background(&mut app)?;
     }
@@ -1874,7 +1874,7 @@ fn failed_probe_record(parent_thread_id: &str, probe_mode: &str) -> ProbeRecord 
 fn schedule_notify_test() {
     thread::spawn(|| {
         thread::sleep(Duration::from_secs(5));
-        notify_mismatch("Test notification from Codex Fingerprint TUI");
+        notify_mismatch("Test notification from stop-fucking-downgrading-codex");
     });
 }
 
@@ -2186,7 +2186,7 @@ fn initialize(socket: &mut WebSocket<UnixStream>) -> Result<()> {
         "initialize",
         json!({
             "clientInfo": {
-                "name": "codex-fingerprint-tui",
+                "name": "stop-fucking-downgrading-codex",
                 "version": env!("CARGO_PKG_VERSION")
             },
             "capabilities": {
