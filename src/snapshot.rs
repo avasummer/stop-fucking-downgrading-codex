@@ -3,14 +3,17 @@ use serde_json::Value;
 use std::{
     fs,
     io::{BufRead, BufReader},
+    os::unix::fs::DirBuilderExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
+    sync::atomic::{AtomicU64, Ordering},
     thread,
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 
 use crate::{
     model::ThreadInfo,
+    operations::ProbeCancel,
     storage::{expand_home, short_id},
 };
 
@@ -22,7 +25,8 @@ pub(crate) struct SnapshotServer {
 }
 
 impl SnapshotServer {
-    pub(crate) fn start(parent: &ThreadInfo) -> Result<Self> {
+    pub(crate) fn start(parent: &ThreadInfo, cancel: &ProbeCancel) -> Result<Self> {
+        cancel.check()?;
         let codex_home = expand_home("~/.codex".into());
         let sessions_root = codex_home.join("sessions");
         let source_rollout = parent
@@ -43,17 +47,24 @@ impl SnapshotServer {
         // macOS limits AF_UNIX socket paths to a short fixed length. The
         // default temp directory under /var/folders/... can consume most of
         // that budget before the socket name is appended.
-        let root = PathBuf::from(format!("/tmp/sfdc-{stamp}"));
+        static SEQUENCE: AtomicU64 = AtomicU64::new(0);
+        let sequence = SEQUENCE.fetch_add(1, Ordering::Relaxed);
+        let root = PathBuf::from(format!(
+            "/tmp/sfdc-{}-{stamp}-{sequence}",
+            std::process::id()
+        ));
         let relative = source_rollout
             .strip_prefix(&sessions_root)
             .context("rollout is outside Codex sessions")?;
-        let rollout_path = root.join("sessions").join(relative);
+        let rollout_path = snapshot_path(&root, relative);
         let socket_path = root.join("app-server.sock");
         let mut child: Option<Child> = None;
+        // Never copy credentials or history into a pre-existing directory.
+        fs::DirBuilder::new().mode(0o700).create(&root)?;
         let result = (|| -> Result<Self> {
-            fs::create_dir_all(&root)?;
             copy_rollout_lineage(&codex_home, &root, source_rollout.clone())?;
 
+            cancel.check()?;
             let config = codex_home.join("config.toml");
             if config.exists() {
                 fs::copy(config, root.join("config.toml"))?;
@@ -67,9 +78,7 @@ impl SnapshotServer {
                 .map(PathBuf::from)
                 .filter(|path| path.exists())
                 .or_else(|| {
-                    let path = PathBuf::from(
-                        "/Users/summer/.codex/packages/app-server-daemon/current/bin/codex",
-                    );
+                    let path = codex_home.join("packages/app-server-daemon/current/bin/codex");
                     path.exists().then_some(path)
                 })
                 .unwrap_or_else(|| PathBuf::from("codex"));
@@ -87,6 +96,7 @@ impl SnapshotServer {
 
             let deadline = Instant::now() + Duration::from_secs(15);
             while Instant::now() < deadline {
+                cancel.check()?;
                 if socket_path.exists() {
                     return Ok(Self {
                         root: root.clone(),
@@ -158,6 +168,14 @@ pub(crate) fn find_latest_rollout_path(codex_home: &Path, thread_id: &str) -> Re
     })
 }
 
+fn snapshot_path(root: &Path, relative: &Path) -> PathBuf {
+    let mut path = root.join("sessions").join(relative);
+    if path.extension().is_some_and(|ext| ext == "zst") {
+        path.set_extension("");
+    }
+    path
+}
+
 pub(crate) fn copy_rollout_lineage(
     codex_home: &Path,
     snapshot_root: &Path,
@@ -176,13 +194,18 @@ pub(crate) fn copy_rollout_lineage(
         let relative = source
             .strip_prefix(&sessions_root)
             .context("rollout lineage is outside Codex sessions")?;
-        let destination = snapshot_root.join("sessions").join(relative);
+        let destination = snapshot_path(snapshot_root, relative);
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent)?;
         }
-        fs::copy(&source, &destination)?;
+        if source.extension().is_some_and(|ext| ext == "zst") {
+            zstd::stream::copy_decode(fs::File::open(&source)?, fs::File::create(&destination)?)
+                .with_context(|| format!("decompress rollout {}", source.display()))?;
+        } else {
+            fs::copy(&source, &destination)?;
+        }
 
-        if let Some(source_thread_id) = history_base_thread_id(&source)? {
+        if let Some(source_thread_id) = history_base_thread_id(&destination)? {
             let source_rollout = find_lineage_rollout_path(codex_home, &source_thread_id)?;
             pending.push(source_rollout);
         }
@@ -224,7 +247,7 @@ pub(crate) fn find_lineage_rollout_path(codex_home: &Path, thread_id: &str) -> R
                 .file_name()
                 .and_then(|name| name.to_str())
                 .unwrap_or_default();
-            if !name.ends_with(&suffix) {
+            if !name.strip_suffix(".zst").unwrap_or(name).ends_with(&suffix) {
                 continue;
             }
             let modified = entry.metadata()?.modified().unwrap_or(UNIX_EPOCH);
@@ -239,4 +262,62 @@ pub(crate) fn find_lineage_rollout_path(codex_home: &Path, thread_id: &str) -> R
             short_id(thread_id)
         )
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compressed_history_keeps_following_exact_thread_ids() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let home = temp.path().canonicalize()?;
+        let sessions = home.join("sessions");
+        fs::create_dir(&sessions)?;
+        let initial = sessions.join("current.jsonl");
+        fs::write(
+            &initial,
+            r#"{"payload":{"history_base":{"thread_id":"parent"}}}"#,
+        )?;
+        let parent = br#"{"payload":{"history_base":{"thread_id":"base"}}}"#;
+        let compressed = sessions.join("rollout-original_parent.jsonl.zst");
+        fs::write(&compressed, zstd::encode_all(&parent[..], 1)?)?;
+        fs::write(sessions.join("rollout-parent_other.jsonl"), "wrong")?;
+        fs::write(
+            sessions.join("base.jsonl.zst"),
+            zstd::encode_all(&b"{}"[..], 1)?,
+        )?;
+        let snapshot = home.join("snapshot");
+        copy_rollout_lineage(&home, &snapshot, initial)?;
+        assert_eq!(
+            fs::read(snapshot.join("sessions/rollout-original_parent.jsonl"))?,
+            parent
+        );
+        assert_eq!(fs::read(snapshot.join("sessions/base.jsonl"))?, b"{}");
+        assert!(compressed.exists());
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires a local Codex thread and app-server"]
+    fn resume_local_snapshot() -> Result<()> {
+        use crate::rpc::{initialize, rpc, ws_connect};
+        let parent = ThreadInfo {
+            id: std::env::var("SFDC_TEST_THREAD")?,
+            ..Default::default()
+        };
+        let snapshot = SnapshotServer::start(&parent, &ProbeCancel::default())?;
+        let mut socket = ws_connect(&snapshot.socket_path)?;
+        initialize(&mut socket)?;
+        let response = rpc(
+            &mut socket,
+            2,
+            "thread/resume",
+            serde_json::json!({
+                "threadId": parent.id, "path": snapshot.rollout_path, "excludeTurns": true
+            }),
+        )?;
+        assert_eq!(response["thread"]["id"], parent.id);
+        Ok(())
+    }
 }

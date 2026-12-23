@@ -7,6 +7,7 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
 use ureq::Agent;
+use ureq::tls::{RootCerts, TlsConfig, TlsProvider};
 
 use crate::{Api, DetectConfig, Error};
 
@@ -23,7 +24,13 @@ static GEMINI_MODEL: LazyLock<Regex> =
 /// An HTTP agent that follows no redirects and returns HTTP errors as responses.
 /// The proxy comes from `ALL_PROXY`/`HTTPS_PROXY`/`HTTP_PROXY`, honoring `NO_PROXY` (ureq's default).
 pub(crate) fn new_agent() -> Agent {
+    // ureq defaults to rustls even when only native-tls is compiled in.
+    let tls = TlsConfig::builder()
+        .provider(TlsProvider::NativeTls)
+        .root_certs(RootCerts::PlatformVerifier)
+        .build();
     Agent::config_builder()
+        .tls_config(tls)
         .http_status_as_error(false)
         .max_redirects(0)
         .proxy(ureq::Proxy::try_from_env())
@@ -254,4 +261,9 @@ impl Options {
 /// The HTTP request `detect` sends for one prompt, or the config error.
 pub fn build_request(config: &DetectConfig, prompt: &str) -> Result<Request, Error> {
     Options::new(config)?.request(prompt)
+}
+
+#[test]
+fn https_agent_uses_compiled_provider() {
+    assert_eq!(new_agent().config().tls_config().provider(), TlsProvider::NativeTls);
 }

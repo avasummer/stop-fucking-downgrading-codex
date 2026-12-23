@@ -1,11 +1,11 @@
-use anyhow::{Result, anyhow};
+use anyhow::{Context, Result, anyhow};
 use std::{
     collections::HashMap,
     fs,
     fs::OpenOptions,
-    io::{self, BufRead, BufReader, Write},
+    io::{self, BufRead, BufReader, Read, Seek, SeekFrom, Write},
     path::PathBuf,
-    process::Command,
+    process::{Command, Stdio},
     thread,
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
@@ -32,22 +32,31 @@ pub(crate) fn history_path() -> PathBuf {
     current
 }
 
-pub(crate) fn load_config() -> AppConfig {
-    fs::read_to_string(config_path())
-        .or_else(|_| fs::read_to_string(legacy_config_path()))
-        .ok()
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+pub(crate) fn load_config() -> Result<AppConfig> {
+    for path in [config_path(), legacy_config_path()] {
+        match fs::read_to_string(&path) {
+            Ok(text) => {
+                return serde_json::from_str(&text).with_context(|| {
+                    format!(
+                        "invalid configuration in {} (file left intact)",
+                        path.display()
+                    )
+                });
+            }
+            Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(error).with_context(|| format!("read {}", path.display())),
+        }
+    }
+    Ok(AppConfig::default())
 }
 
-pub(crate) fn save_config(config: &AppConfig) -> Result<()> {
-    let path = config_path();
+pub(crate) fn save_config(path: &std::path::Path, config: &AppConfig) -> Result<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
     let temporary_path = path.with_extension(format!("json.tmp-{}", std::process::id()));
     fs::write(&temporary_path, serde_json::to_vec_pretty(config)?)?;
-    if let Err(error) = fs::rename(&temporary_path, &path) {
+    if let Err(error) = fs::rename(&temporary_path, path) {
         let _ = fs::remove_file(&temporary_path);
         return Err(error.into());
     }
@@ -78,7 +87,7 @@ pub(crate) fn truncate(value: &str, max_chars: usize) -> String {
 
 pub(crate) fn audio_fixture_path() -> Result<PathBuf> {
     let configured =
-        std::env::var("SFDC_AUDIO_FIXTURE").unwrap_or_else(|_| "~/Downloads/test.mp3".into());
+        std::env::var("SFDC_AUDIO_FIXTURE").unwrap_or_else(|_| "assets/test.mp3".into());
     let path = expand_home(configured);
     if !path.is_file() {
         return Err(anyhow!(
@@ -126,13 +135,21 @@ pub(crate) fn relative_time(timestamp_ms: u64) -> String {
 }
 
 pub(crate) fn notify_mismatch(message: &str) {
-    print!(
-        "\x07\x1b]9;{PRODUCT_SHORT_NAME}: {}\x07",
-        message.replace('\u{7}', "")
-    );
-    let _ = io::stdout().flush();
-    let escaped = escape_applescript_string(message);
-    let _ = Command::new("osascript")
+    if cfg!(test) {
+        return;
+    }
+    let message = message
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(500)
+        .collect::<String>();
+    let mut out = io::stdout().lock();
+    let _ = write!(out, "\x07\x1b]9;{PRODUCT_SHORT_NAME}: {message}\x07");
+    let _ = out.flush();
+    drop(out);
+    let escaped = escape_applescript_string(&message);
+    let _ = thread::Builder::new().name("notify".into()).spawn(move || {
+        let _ = Command::new("osascript")
         .args([
             "-e",
             &format!(
@@ -140,7 +157,11 @@ pub(crate) fn notify_mismatch(message: &str) {
                 escaped
             ),
         ])
-        .spawn();
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status();
+    });
 }
 
 pub(crate) fn escape_applescript_string(value: &str) -> String {
@@ -185,19 +206,62 @@ pub(crate) fn schedule_notify_test() {
         notify_mismatch(&format!("Test notification from {PRODUCT_NAME}"));
     });
 }
+
+// Read from the end of large JSONL files. Skip oversized, usually binary,
+// records without accumulating a full audio or tool payload in memory.
+pub(crate) fn newest_lines(
+    mut file: impl Read + Seek,
+    mut visit: impl FnMut(&[u8]) -> bool,
+) -> io::Result<()> {
+    const BLOCK: usize = 64 * 1024;
+    const MAX_LINE: usize = 2 * 1024 * 1024;
+    let mut pos = file.seek(SeekFrom::End(0))?;
+    let mut buf = vec![0; BLOCK];
+    let mut reversed = Vec::new();
+    let mut skip = false;
+    while pos > 0 {
+        let size = pos.min(BLOCK as u64) as usize;
+        pos -= size as u64;
+        file.seek(SeekFrom::Start(pos))?;
+        file.read_exact(&mut buf[..size])?;
+        for byte in buf[..size].iter().rev() {
+            if *byte == b'\n' {
+                if !skip && !reversed.is_empty() {
+                    reversed.reverse();
+                    if visit(&reversed) {
+                        return Ok(());
+                    }
+                }
+                reversed.clear();
+                skip = false;
+            } else if reversed.len() == MAX_LINE {
+                skip = true;
+            } else if !skip {
+                reversed.push(*byte);
+            }
+        }
+    }
+    if !skip && !reversed.is_empty() {
+        reversed.reverse();
+        visit(&reversed);
+    }
+    Ok(())
+}
+
 pub(crate) fn latest_probe_for(path: &PathBuf, thread_id: &str) -> Result<Option<ProbeRecord>> {
     if !path.is_file() {
         return Ok(None);
     }
     let mut latest = None;
-    for line in BufReader::new(fs::File::open(path)?).lines() {
-        let line = line?;
-        if let Ok(record) = serde_json::from_str::<ProbeRecord>(&line)
+    newest_lines(fs::File::open(path)?, |line| {
+        if let Ok(record) = serde_json::from_slice::<ProbeRecord>(line)
             && record.parent_thread_id == thread_id
         {
             latest = Some(record);
+            return true;
         }
-    }
+        false
+    })?;
     Ok(latest)
 }
 
@@ -221,7 +285,69 @@ pub(crate) fn persist_probe(path: &PathBuf, record: &ProbeRecord) -> Result<()> 
         std::fs::create_dir_all(parent)?;
     }
     let mut file = OpenOptions::new().create(true).append(true).open(path)?;
-    serde_json::to_writer(&mut file, record)?;
-    file.write_all(b"\n")?;
+    let mut line = serde_json::to_vec(record)?;
+    line.push(b'\n');
+    file.lock()?;
+    file.write_all(&line)?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reverse_reader_handles_split_utf8_and_skips_binary_sized_rows() {
+        let long = "常".repeat(65_537);
+        let huge = "z".repeat(3 * 1024 * 1024);
+        for newline in ["", "\n"] {
+            let data = format!("one\n{long}\n{huge}\n\nlast{newline}");
+            let mut result = Vec::new();
+            newest_lines(io::Cursor::new(data), |line| {
+                result.push(String::from_utf8(line.to_vec()).unwrap());
+                false
+            })
+            .unwrap();
+            assert_eq!(result, ["last", &long, "one"]);
+        }
+    }
+
+    #[test]
+    fn tail_reader_stops_as_soon_as_enough_messages_arrive() {
+        let text = String::from("a\nb\nc\n");
+        let mut seen = Vec::new();
+        newest_lines(io::Cursor::new(text), |line| {
+            seen.push(line[0]);
+            seen.len() == 2
+        })
+        .unwrap();
+        assert_eq!(seen, b"cb");
+    }
+
+    #[test]
+    fn concurrent_history_appends_are_individually_parseable() {
+        let path = std::env::temp_dir().join(format!("sfdc-writes-{}.jsonl", std::process::id()));
+        let original = failed_probe_record("test", "full");
+        thread::scope(|scope| {
+            for i in 0..8 {
+                let mut record = original.clone();
+                record.parent_thread_id = format!("thread-{i}");
+                record.output = "音频".repeat(2048);
+                let path = &path;
+                scope.spawn(move || {
+                    for _ in 0..5 {
+                        persist_probe(path, &record).unwrap();
+                    }
+                });
+            }
+        });
+        let history = load_probe_history(&path);
+        let lines = fs::read_to_string(&path).unwrap();
+        fs::remove_file(path).unwrap();
+        assert_eq!(history.len(), 8);
+        assert_eq!(lines.lines().count(), 40);
+        for line in lines.lines() {
+            serde_json::from_str::<ProbeRecord>(line).unwrap();
+        }
+    }
 }

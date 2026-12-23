@@ -1,0 +1,38 @@
+#!/bin/sh
+# Use Desktop's WebSocket transport over the same local socket as SFDC.
+set -eu
+if [ "$(uname -s)" != Darwin ]; then
+    echo "This launcher requires Codex Desktop on macOS." >&2
+    exit 1
+fi
+running=$(/usr/bin/osascript -e 'application id "com.openai.codex" is running')
+if [ "$running" != false ]; then
+    echo "Desktop is already running. Finish active work and quit Desktop before using this launcher." >&2
+    exit 1
+fi
+
+home=${CODEX_HOME:-"$HOME/.codex"}
+socket="$home/app-server-control/app-server-control.sock"
+case "$socket" in
+    *[!a-zA-Z0-9_./-]*)
+        echo "Desktop needs a Unix socket path without spaces or URL special characters." >&2
+        exit 1 ;;
+    /*) ;;
+    *) echo "CODEX_HOME must be an absolute path." >&2; exit 1 ;;
+esac
+cli="$home/packages/app-server-daemon/current/bin/codex"
+if [ ! -x "$cli" ]; then cli=codex; fi
+if ! "$cli" app-server daemon version | grep -Eq '"status"[[:space:]]*:[[:space:]]*"running"'; then
+    "$cli" app-server daemon start
+fi
+if [ ! -S "$socket" ]; then
+    echo "No Codex daemon at $socket" >&2
+    exit 1
+fi
+
+# Set the environment only for this launch. Do not change global settings.
+exec /usr/bin/open -b com.openai.codex \
+    --env "CODEX_HOME=$home" \
+    --env CODEX_APP_SERVER_FORCE_CLI=0 \
+    --env CODEX_APP_SERVER_USE_LOCAL_DAEMON=1 \
+    --env "CODEX_APP_SERVER_WS_URL=ws+unix://localhost$socket:/rpc"

@@ -3,14 +3,13 @@ use serde_json::Value;
 use std::{
     collections::{HashMap, HashSet},
     fs,
-    io::{BufRead, BufReader},
     path::PathBuf,
 };
 
 use crate::{
     model::{PreviewData, PreviewMessage, SessionRow, ThreadInfo},
     snapshot::find_latest_rollout_path,
-    storage::{expand_home, latest_probe_for, truncate},
+    storage::{expand_home, latest_probe_for, newest_lines, truncate},
 };
 
 pub(crate) fn thread_parent_id(thread: &ThreadInfo) -> Option<&str> {
@@ -130,7 +129,12 @@ pub(crate) fn message_from_rollout_record(value: &Value) -> Option<PreviewMessag
         .map(str::to_owned)
         .or_else(|| message.get("content").map(value_text))?;
     let text = truncate(&text, 240);
-    if text.is_empty() {
+    if text.is_empty()
+        || (role == "user"
+            && ["<environment_context>", "# AGENTS.md instructions for "]
+                .iter()
+                .any(|prefix| text.starts_with(prefix)))
+    {
         return None;
     }
     Some(PreviewMessage { role, text })
@@ -163,22 +167,18 @@ pub(crate) fn load_preview(thread: &ThreadInfo, history_path: &PathBuf) -> Resul
         && path.is_file()
     {
         let file = fs::File::open(path)?;
-        for line in BufReader::new(file).lines() {
-            let line = line?;
-            if let Ok(value) = serde_json::from_str::<Value>(&line)
+        newest_lines(file, |line| {
+            if let Ok(value) = serde_json::from_slice::<Value>(line)
                 && let Some(message) = message_from_rollout_record(&value)
-            {
-                if messages.last().is_some_and(|previous: &PreviewMessage| {
+                && !messages.last().is_some_and(|previous: &PreviewMessage| {
                     previous.role == message.role && previous.text == message.text
-                }) {
-                    continue;
-                }
+                })
+            {
                 messages.push(message);
-                if messages.len() > 8 {
-                    messages.remove(0);
-                }
             }
-        }
+            messages.len() >= 8
+        })?;
+        messages.reverse();
     }
     let recent_probe = latest_probe_for(history_path, &thread.id)?;
     Ok(PreviewData {

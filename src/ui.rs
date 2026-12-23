@@ -1,120 +1,73 @@
-use crossterm::event::KeyCode;
+mod activity;
+mod overlays;
+pub(crate) use overlays::handle_config_key;
+
 use ratatui::{
-    layout::{Constraint, Direction, Layout, Rect},
+    layout::{Constraint, Layout, Rect},
     style::{Color, Modifier, Style},
     text::{Line, Span},
-    widgets::{Block, Borders, Clear, Gauge, List, ListItem, ListState, Paragraph, Wrap},
+    widgets::{Block, Borders, List, ListItem, ListState, Paragraph, Wrap},
 };
 
 use crate::{
     app::App,
-    model::{FocusPane, PRODUCT_SHORT_NAME, ProbePlan, ProbeRecord, ProbeStage, ThreadInfo},
-    storage::{relative_time, schedule_notify_test, short_id, truncate},
+    model::{Activity, FocusPane, ProbeRecord, ProbeStage, ThreadInfo, Verdict},
+    storage::{relative_time, truncate},
 };
 
 pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
-    let areas = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(5),
-            Constraint::Min(10),
-            Constraint::Length(2),
-        ])
-        .split(frame.area());
+    let area = frame.area();
+    let [monitor, body, footer] = Layout::vertical([
+        Constraint::Length(if area.height < 13 { 4 } else { 5 }),
+        Constraint::Min(0),
+        Constraint::Length(2),
+    ])
+    .areas(area);
+    activity::draw_monitor(frame, app, monitor);
 
-    let monitor_block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
-        .title(Span::styled(
-            format!(" {PRODUCT_SHORT_NAME} Monitor "),
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ));
-    let monitor_inner = monitor_block.inner(areas[0]);
-    frame.render_widget(monitor_block, areas[0]);
-    let monitor_rows = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Length(1),
-            Constraint::Length(1),
-            Constraint::Min(1),
-        ])
-        .split(monitor_inner);
-
-    let stage_style = Style::default()
-        .fg(stage_color(app.stage))
-        .add_modifier(Modifier::BOLD);
-    let monitor_line = Line::from(vec![
-        Span::styled(
-            PRODUCT_SHORT_NAME,
-            Style::default()
-                .fg(Color::Cyan)
-                .add_modifier(Modifier::BOLD),
-        ),
-        Span::raw("  "),
-        Span::styled(spinner_glyph(app.spinner), stage_style),
-        Span::raw(" "),
-        Span::styled(app.stage.label(), stage_style),
-        Span::raw("  "),
-        Span::styled(progress_label(app), Style::default().fg(Color::White)),
-        Span::raw("  "),
-        Span::styled(
-            format!(
-                "{} nums · {} chars",
-                app.progress_numbers, app.progress_output_chars
-            ),
-            Style::default().fg(Color::LightBlue),
-        ),
-        Span::raw("  "),
-        Span::styled(
-            format!(
-                "monitoring {} sessions",
-                app.config.monitored_thread_ids.len()
-            ),
-            Style::default().fg(Color::DarkGray),
-        ),
-    ]);
-    frame.render_widget(Paragraph::new(monitor_line), monitor_rows[0]);
-
-    let gauge = Gauge::default()
-        .gauge_style(
-            Style::default()
-                .fg(stage_color(app.stage))
-                .bg(Color::Rgb(25, 31, 48)),
-        )
-        .ratio(progress_ratio(app))
-        .label(format!("{}%", (progress_ratio(app) * 100.0).round() as u16));
-    frame.render_widget(gauge, monitor_rows[1]);
-
-    let stream = if app.progress_stream.is_empty() {
-        format!("{}  ·  {}", app.progress_message, app.status)
+    let wide = area.width >= 138;
+    let narrow = area.width < 76;
+    let [lists, details] = if narrow {
+        let height = if body.height >= 13 {
+            (body.height / 2).max(6)
+        } else {
+            body.height
+        };
+        Layout::vertical([Constraint::Length(height), Constraint::Min(0)]).areas(body)
     } else {
-        format!("{}  ·  {}", app.progress_stream, app.progress_message)
+        Layout::horizontal([
+            Constraint::Percentage(if wide { 49 } else { 42 }),
+            Constraint::Min(0),
+        ])
+        .areas(body)
     };
-    frame.render_widget(
-        Paragraph::new(Line::from(vec![
-            Span::styled("stream ", Style::default().fg(Color::DarkGray)),
-            Span::styled(stream, Style::default().fg(Color::Gray)),
-        ]))
-        .wrap(Wrap { trim: true }),
-        monitor_rows[2],
-    );
+    let left = if wide {
+        Layout::horizontal([Constraint::Percentage(43), Constraint::Percentage(57)]).areas(lists)
+    } else if app.focus_pane == FocusPane::Monitoring {
+        [lists, Rect::default()]
+    } else {
+        [Rect::default(), lists]
+    };
+    draw_lists(frame, app, left, wide);
+    draw_details(frame, app, details);
+    draw_footer(frame, app, footer);
+    if app.help_open {
+        overlays::help(frame);
+    }
+    if app.config_open {
+        overlays::config(frame, app);
+    }
+    if app.quit_prompt {
+        overlays::quit(frame, app);
+    }
+}
 
-    let body = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(44), Constraint::Percentage(56)])
-        .split(areas[1]);
-
-    let left = Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([Constraint::Percentage(34), Constraint::Percentage(66)])
-        .split(body[0]);
-
+fn draw_lists(frame: &mut ratatui::Frame<'_>, app: &App, left: [Rect; 2], wide: bool) {
     let monitoring_threads = app.monitoring_threads();
     let monitoring_items = monitoring_threads
         .iter()
-        .map(|thread| {
+        .enumerate()
+        .map(|(index, thread)| {
             let title = thread
                 .name
                 .as_deref()
@@ -130,21 +83,21 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                 " "
             };
             let (lamp, lamp_style, result_text) = thread_status(app, thread);
-            ListItem::new(vec![
+            let mut lines = vec![
+                session_heading(
+                    parent_marker,
+                    lamp,
+                    lamp_style,
+                    "".into(),
+                    thread,
+                    app.activity.get(&thread.id).copied().unwrap_or_default(),
+                    &truncate(title, 20),
+                ),
                 Line::from(vec![
-                    Span::styled(parent_marker, Style::default().fg(Color::White)),
-                    Span::raw(" "),
-                    Span::styled(lamp, lamp_style),
-                    Span::raw(" "),
                     Span::styled(
-                        truncate(title, 20),
-                        Style::default()
-                            .fg(Color::White)
-                            .add_modifier(Modifier::BOLD),
+                        app.session_label(&thread.id),
+                        Style::default().fg(Color::DarkGray),
                     ),
-                ]),
-                Line::from(vec![
-                    Span::styled(short_id(&thread.id), Style::default().fg(Color::DarkGray)),
                     Span::raw(" "),
                     Span::styled(
                         thread.model.as_deref().unwrap_or("unknown"),
@@ -152,7 +105,11 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     ),
                 ]),
                 Line::from(Span::styled(result_text, lamp_style)),
-            ])
+            ];
+            if index + 1 < monitoring_threads.len() {
+                lines.push(Line::default());
+            }
+            ListItem::new(lines)
         })
         .collect::<Vec<_>>();
     let monitoring = List::new(monitoring_items)
@@ -167,11 +124,12 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     }),
                 )
                 .title(format!(
-                    " Monitoring · {} ",
-                    app.config.monitored_thread_ids.len()
+                    " Monitoring · {}{} ",
+                    app.config.monitored_thread_ids.len(),
+                    if wide { "" } else { "  → Sessions" }
                 )),
         )
-        .highlight_style(Style::default().bg(Color::Rgb(25, 75, 55)).fg(Color::White));
+        .highlight_style(Style::default().bg(Color::Rgb(25, 75, 55)));
     let mut monitoring_state = ListState::default();
     if app.focus_pane == FocusPane::Monitoring && !monitoring_threads.is_empty() {
         monitoring_state.select(Some(app.monitoring_selected));
@@ -181,7 +139,8 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
     let rows = app.session_rows();
     let items = rows
         .iter()
-        .map(|row| {
+        .enumerate()
+        .map(|(index, row)| {
             let thread = &app.threads[row.thread_index];
             let title = thread
                 .name
@@ -213,64 +172,35 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             } else {
                 " "
             };
-            let (lamp, lamp_style, _) = thread_status(app, thread);
-            let probe = app.probe_history.get(&thread.id);
+            let (lamp, lamp_style, result_text) = thread_status(app, thread);
             let expected_model = thread.model.as_deref().unwrap_or("unknown");
-            let detected_model = probe
-                .and_then(|record| record.analysis.as_ref())
-                .map(|analysis| analysis.prediction_name.as_str())
-                .unwrap_or("no probe");
-            let match_color = probe
-                .and_then(|record| record.analysis.as_ref())
-                .map(|analysis| {
-                    if analysis
-                        .prediction_name
-                        .to_ascii_lowercase()
-                        .contains(&expected_model.to_ascii_lowercase())
-                    {
-                        Color::Green
-                    } else {
-                        Color::Red
-                    }
-                })
-                .unwrap_or(Color::DarkGray);
-            let probe_time = probe
-                .map(|record| relative_time(record.timestamp_ms))
-                .unwrap_or_else(|| "never".into());
-            ListItem::new(vec![
-                Line::from(vec![
-                    Span::styled(parent_marker, Style::default().fg(Color::White)),
-                    Span::raw(" "),
-                    Span::styled(lamp, lamp_style),
-                    Span::raw(" "),
-                    Span::styled(tree_prefix, Style::default().fg(Color::DarkGray)),
-                    Span::styled(
-                        title,
-                        Style::default()
-                            .fg(model_color(thread.model.as_deref().unwrap_or("")))
-                            .add_modifier(Modifier::BOLD),
-                    ),
-                ]),
+            let mut lines = vec![
+                session_heading(
+                    parent_marker,
+                    lamp,
+                    lamp_style,
+                    tree_prefix,
+                    thread,
+                    app.activity.get(&thread.id).copied().unwrap_or_default(),
+                    title,
+                ),
                 Line::from(vec![
                     Span::raw("  "),
-                    Span::styled(short_id(&thread.id), Style::default().fg(Color::DarkGray)),
+                    Span::styled(
+                        app.session_label(&thread.id),
+                        Style::default().fg(Color::DarkGray),
+                    ),
                     Span::raw("  "),
                     Span::styled(branch, Style::default().fg(Color::Rgb(130, 145, 175))),
                     Span::raw("  "),
                     Span::styled(expected_model, Style::default().fg(Color::Gray)),
                 ]),
-                Line::from(vec![
-                    Span::raw("  "),
-                    Span::styled(
-                        format!("{} | {}", expected_model, detected_model),
-                        Style::default().fg(match_color),
-                    ),
-                    Span::styled(
-                        format!(" [{}]", probe_time),
-                        Style::default().fg(Color::DarkGray),
-                    ),
-                ]),
-            ])
+                Line::from(vec![Span::raw("  "), Span::styled(result_text, lamp_style)]),
+            ];
+            if index + 1 < rows.len() {
+                lines.push(Line::default());
+            }
+            ListItem::new(lines)
         })
         .collect::<Vec<_>>();
 
@@ -289,18 +219,47 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                         Color::Rgb(55, 70, 100)
                     }),
                 )
-                .title(format!(" Sessions · {} ", rows.len())),
+                .title(format!(
+                    " Sessions · {}{} ",
+                    rows.len(),
+                    if wide { "" } else { "  ← Monitoring" }
+                )),
         )
-        .highlight_style(Style::default().bg(Color::Rgb(25, 55, 95)).fg(Color::White));
+        .highlight_style(Style::default().bg(Color::Rgb(25, 55, 95)));
     frame.render_stateful_widget(list, left[1], &mut state);
+}
 
-    let right = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Percentage(52), Constraint::Min(8)])
-        .split(body[1]);
-
-    let preview_title = app
-        .selected_thread()
+fn draw_details(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    if area.is_empty() {
+        return;
+    }
+    let selected = app.selected_thread();
+    let selected_id = app.selected_id();
+    let has_activity = selected_id.is_some_and(|id| {
+        app.resumes.contains_key(id)
+            || app.config.pending_continuations.contains_key(id)
+            || app.config.resume_targets.contains_key(id)
+            || app
+                .jobs
+                .for_thread(id)
+                .and_then(|job| job.resume())
+                .is_some()
+            || app.probe_errors.contains_key(id)
+    });
+    let result_height = if area.height < 11 {
+        if has_activity && area.height < 9 {
+            0
+        } else if has_activity {
+            4
+        } else {
+            area.height
+        }
+    } else {
+        (area.height / 2).clamp(5, 14)
+    };
+    let right: [Rect; 2] =
+        Layout::vertical([Constraint::Min(0), Constraint::Length(result_height)]).areas(area);
+    let preview_title = selected
         .map(|thread| {
             let title = thread
                 .name
@@ -310,7 +269,12 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             format!(" Session preview · {} ", truncate(title, 34))
         })
         .unwrap_or_else(|| " Session preview ".into());
-    let mut preview_lines = Vec::new();
+    let mut preview_lines = selected_id
+        .map(|id| activity::session_activity(app, id))
+        .unwrap_or_default();
+    if !preview_lines.is_empty() && right[0].height > 8 {
+        preview_lines.push(Line::default());
+    }
     if app.preview_loading {
         preview_lines.push(Line::from(vec![
             Span::styled(
@@ -319,13 +283,19 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
             ),
             Span::raw(" loading recent messages..."),
         ]));
-    } else if app.preview_messages.is_empty() {
+    } else if app.preview_messages.is_empty() || app.preview_thread_id.as_deref() != selected_id {
         preview_lines.push(Line::from(Span::styled(
             "No recent messages available",
             Style::default().fg(Color::DarkGray),
         )));
     } else {
-        for message in &app.preview_messages {
+        // Budget up to two lines per message, retaining the most recent
+        // exchange even if older messages were very long.
+        let space =
+            usize::from(right[0].height.saturating_sub(2)).saturating_sub(preview_lines.len());
+        let slots = space.div_ceil(2).max(1);
+        let start = app.preview_messages.len().saturating_sub(slots);
+        for message in &app.preview_messages[start..] {
             let role_color = if message.role == "assistant" {
                 Color::Cyan
             } else {
@@ -343,7 +313,10 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
                     ),
                     Style::default().fg(role_color).add_modifier(Modifier::BOLD),
                 ),
-                Span::styled(&message.text, Style::default().fg(Color::Gray)),
+                Span::styled(
+                    truncate(&message.text, usize::from(right[0].width.saturating_sub(8))),
+                    Style::default().fg(Color::Gray),
+                ),
             ]));
         }
     }
@@ -357,309 +330,62 @@ pub(crate) fn draw(frame: &mut ratatui::Frame<'_>, app: &App) {
         .wrap(Wrap { trim: true });
     frame.render_widget(preview, right[0]);
 
-    let result = app.recent_probe.as_ref().or(app.last_probe.as_ref());
+    let result = selected_id.and_then(|id| app.probe_history.get(id));
     let result_lines = render_result_lines(result, app.spinner);
     let result_block = Paragraph::new(result_lines)
         .block(
             Block::default()
                 .borders(Borders::ALL)
                 .border_style(Style::default().fg(Color::Rgb(55, 70, 100)))
-                .title(" Latest probe · confidence rank "),
+                .title(if result.is_some_and(|record| record.analysis.is_some()) {
+                    " Latest probe · confidence rank "
+                } else {
+                    " Latest probe "
+                }),
         )
         .wrap(Wrap { trim: true });
     frame.render_widget(result_block, right[1]);
+}
 
-    let keys = if frame.area().width < 110 {
-        "← monitor · → sessions · ↑↓ move · Enter manage · m toggle · p/P probe · c config · q quit"
+fn draw_footer(frame: &mut ratatui::Frame<'_>, app: &App, area: Rect) {
+    let keys = [
+        "←→ panes · ↑↓ move · Enter select · Tab jobs · p partial · P full · R resume · o attach · m monitor · g target · r reload · c config · ? help · q quit",
+        "←→ panes · ↑↓ move · Enter select · Tab jobs · p/P probe · R resume · o attach · m monitor · r · c · ? help · q quit",
+        "←→ panes · Enter select · Tab jobs · p/P probe · R resume · o attach · m · c · ? · q",
+        "←→ · Enter · Tab jobs · p/P · R resume · o attach · m · c · ? · q",
+        "←→ Enter Tab p/P R o g m r c ? q",
+        "p/P R o m c ? q",
+    ].into_iter().find(|line| Line::from(*line).width() <= area.width as usize).unwrap_or("q");
+    let (status, style) = if app.closing {
+        (
+            "Closing · waiting for cleanup and active handoffs · b background",
+            Color::Yellow,
+        )
+    } else if let Some(error) = app.config_error.as_ref().or(app.history_error.as_ref()) {
+        (error.as_str(), Color::LightRed)
     } else {
-        "← monitor · → sessions · ↑↓ move · Enter manage · m toggle · p partial · P full · c config · q quit"
+        let color = if app.status.to_ascii_lowercase().contains("failed") {
+            Color::LightRed
+        } else {
+            Color::Gray
+        };
+        (app.status.as_str(), color)
     };
     let footer_lines = vec![
         Line::from(vec![
             Span::styled("status ", Style::default().fg(Color::DarkGray)),
-            Span::styled(&app.status, Style::default().fg(Color::Gray)),
+            Span::styled(status, Style::default().fg(style)),
         ]),
-        Line::from(Span::styled(keys, Style::default().fg(Color::DarkGray))),
-    ];
-    frame.render_widget(
-        Paragraph::new(footer_lines).wrap(Wrap { trim: true }),
-        areas[2],
-    );
-
-    if app.config_open {
-        draw_config_overlay(frame, app);
-    }
-    if app.quit_prompt {
-        draw_quit_overlay(frame, app);
-    }
-}
-
-pub(crate) fn handle_config_key(app: &mut App, key: KeyCode) -> bool {
-    match key {
-        KeyCode::Esc | KeyCode::Char('c') => app.config_open = false,
-        KeyCode::Char('q') => {
-            app.config_open = false;
-            app.quit_prompt = true;
-        }
-        KeyCode::Up | KeyCode::Char('k') => {
-            app.config_cursor = app.config_cursor.saturating_sub(1);
-        }
-        KeyCode::Down | KeyCode::Char('j') => {
-            app.config_cursor = (app.config_cursor + 1).min(5);
-        }
-        KeyCode::Left => adjust_config_value(app, -1),
-        KeyCode::Right | KeyCode::Enter => adjust_config_value(app, 1),
-        KeyCode::Char('s') => app.save_config_status(),
-        _ => {}
-    }
-    true
-}
-
-pub(crate) fn adjust_config_value(app: &mut App, direction: i64) {
-    if app.config_cursor == 4 {
-        app.status = "Test notification scheduled in 5 seconds".into();
-        schedule_notify_test();
-        return;
-    }
-    if app.config_cursor == 5 {
-        app.config.astra_audio_probe = !app.config.astra_audio_probe;
-        app.save_config_status();
-        return;
-    }
-    match app.config_cursor {
-        0 => {
-            app.config.partial_samples = if direction < 0 {
-                app.config.partial_samples.saturating_sub(1).max(1)
-            } else {
-                (app.config.partial_samples + 1).min(3)
-            };
-            app.probe_plan = ProbePlan::partial(app.config.partial_samples);
-        }
-        1 => {
-            app.config.auto_samples = if direction < 0 {
-                app.config.auto_samples.saturating_sub(1).max(1)
-            } else {
-                (app.config.auto_samples + 1).min(3)
-            };
-        }
-        2 => {
-            let interval = app.config.auto_interval_secs as i64 + direction * 60;
-            app.config.auto_interval_secs = interval.clamp(60, 86_400) as u64;
-        }
-        3 => app.config.mismatch_action = app.config.mismatch_action.next(),
-        _ => {}
-    }
-    app.save_config_status();
-}
-
-pub(crate) fn centered_rect(percent_x: u16, percent_y: u16, area: Rect) -> Rect {
-    let vertical = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([
-            Constraint::Percentage((100 - percent_y) / 2),
-            Constraint::Percentage(percent_y),
-            Constraint::Percentage((100 - percent_y) / 2),
-        ])
-        .split(area);
-    Layout::default()
-        .direction(Direction::Horizontal)
-        .constraints([
-            Constraint::Percentage((100 - percent_x) / 2),
-            Constraint::Percentage(percent_x),
-            Constraint::Percentage((100 - percent_x) / 2),
-        ])
-        .split(vertical[1])[1]
-}
-
-pub(crate) fn draw_config_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
-    let area = centered_rect(72, 72, frame.area());
-    frame.render_widget(Clear, area);
-    let block = Block::default()
-        .borders(Borders::ALL)
-        .border_style(Style::default().fg(Color::Magenta))
-        .title(" Config · ↑↓ select · ←→ change ");
-    let inner = block.inner(area);
-    frame.render_widget(block, area);
-    let sections = Layout::default()
-        .direction(Direction::Vertical)
-        .constraints([Constraint::Min(13), Constraint::Length(6)])
-        .split(inner);
-    let items = vec![
-        ListItem::new(vec![
-            Line::from(Span::styled(
-                "Partial samples",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!(
-                "{} samples · p uses this value",
-                app.config.partial_samples
-            )),
-        ]),
-        ListItem::new(vec![
-            Line::from(Span::styled(
-                "Monitoring samples",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!(
-                "{} samples per monitored session",
-                app.config.auto_samples
-            )),
-        ]),
-        ListItem::new(vec![
-            Line::from(Span::styled(
-                "Monitoring interval",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(format!(
-                "{} seconds after each successful sample",
-                app.config.auto_interval_secs
-            )),
-        ]),
-        ListItem::new(vec![
-            Line::from(Span::styled(
-                "Mismatch action",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(app.config.mismatch_action.label()),
-        ]),
-        ListItem::new(vec![
-            Line::from(Span::styled(
-                "Test notify",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from("Press Enter to notify after 5 seconds"),
-        ]),
-        ListItem::new(vec![
-            Line::from(Span::styled(
-                "Astra 6.3 audio validation",
-                Style::default()
-                    .fg(Color::White)
-                    .add_modifier(Modifier::BOLD),
-            )),
-            Line::from(if app.config.astra_audio_probe {
-                "enabled · Astra uses native localAudio"
-            } else {
-                "disabled · Astra uses numeric fingerprinting"
-            }),
-        ]),
-    ];
-    let mut state = ListState::default();
-    state.select(Some(app.config_cursor));
-    let list = List::new(items)
-        .highlight_style(Style::default().bg(Color::Rgb(55, 35, 75)).fg(Color::White))
-        .highlight_symbol("▸ ");
-    frame.render_stateful_widget(list, sections[0], &mut state);
-    let explanation = Paragraph::new(vec![
         Line::from(Span::styled(
-            "Monitoring is the target set",
-            Style::default()
-                .fg(Color::LightBlue)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("Each session is probed after this interval from its last successful sample."),
-        Line::from(format!(
-            "{} sessions currently selected",
-            app.config.monitored_thread_ids.len()
-        )),
-        Line::from(Span::styled(
-            "mismatch resume opens a new session and uses the source session ID",
-            Style::default().fg(Color::Yellow),
-        )),
-        Line::from("Astra audio validation can be toggled independently."),
-        Line::from("s save · c/Esc close · q exit prompt"),
-    ])
-    .wrap(Wrap { trim: true });
-    frame.render_widget(explanation, sections[1]);
-}
-
-pub(crate) fn draw_quit_overlay(frame: &mut ratatui::Frame<'_>, app: &App) {
-    let area = centered_rect(60, 32, frame.area());
-    frame.render_widget(Clear, area);
-    let lines = vec![
-        Line::from(Span::styled(
-            "Keep monitor resident?",
-            Style::default()
-                .fg(Color::Yellow)
-                .add_modifier(Modifier::BOLD),
-        )),
-        Line::from("b  keep running in background and restore state next time"),
-        Line::from("x  close monitor and disable resident mode"),
-        Line::from("Esc  cancel"),
-        Line::from(format!(
-            "{} monitored sessions",
-            app.config.monitored_thread_ids.len()
+            if app.closing {
+                "b keep running in background"
+            } else {
+                keys
+            },
+            Style::default().fg(Color::DarkGray),
         )),
     ];
-    frame.render_widget(
-        Paragraph::new(lines)
-            .block(
-                Block::default()
-                    .borders(Borders::ALL)
-                    .border_style(Style::default().fg(Color::Yellow))
-                    .title(" Exit "),
-            )
-            .style(Style::default().bg(Color::Rgb(17, 22, 35)))
-            .wrap(Wrap { trim: true }),
-        area,
-    );
-}
-
-pub(crate) fn progress_ratio(app: &App) -> f64 {
-    match app.stage {
-        ProbeStage::Idle | ProbeStage::Loading => 0.0,
-        ProbeStage::Preparing => 0.16,
-        ProbeStage::Compacting => 0.28,
-        ProbeStage::Forking => {
-            if app.progress_total == 0 {
-                0.25
-            } else {
-                0.20 + 0.40 * (app.progress_current as f64 / app.progress_total as f64)
-            }
-        }
-        ProbeStage::Requesting => 0.60,
-        ProbeStage::Sampling => {
-            if app.progress_total == 0 {
-                0.65
-            } else {
-                0.60 + 0.27 * (app.progress_current as f64 / app.progress_total as f64)
-            }
-        }
-        ProbeStage::Verifying => 0.93,
-        ProbeStage::Completed => 1.0,
-        ProbeStage::Failed => 1.0,
-    }
-}
-
-pub(crate) fn progress_label(app: &App) -> String {
-    match app.stage {
-        ProbeStage::Compacting
-        | ProbeStage::Forking
-        | ProbeStage::Requesting
-        | ProbeStage::Sampling
-        | ProbeStage::Verifying => {
-            format!(
-                "{} {}/{}",
-                app.stage.label(),
-                if app.stage == ProbeStage::Compacting {
-                    0
-                } else {
-                    app.progress_current
-                },
-                app.progress_total
-            )
-        }
-        _ => app.stage.label().into(),
-    }
+    frame.render_widget(Paragraph::new(footer_lines), area);
 }
 
 pub(crate) fn spinner_glyph(index: usize) -> &'static str {
@@ -668,14 +394,64 @@ pub(crate) fn spinner_glyph(index: usize) -> &'static str {
 
 pub(crate) fn stage_color(stage: ProbeStage) -> Color {
     match stage {
-        ProbeStage::Failed => Color::Red,
-        ProbeStage::Completed => Color::Green,
         ProbeStage::Verifying => Color::Magenta,
         ProbeStage::Compacting => Color::Blue,
         ProbeStage::Forking => Color::Yellow,
         ProbeStage::Requesting => Color::LightYellow,
         ProbeStage::Sampling => Color::Cyan,
         _ => Color::LightBlue,
+    }
+}
+
+fn session_heading(
+    marker: &'static str,
+    lamp: &'static str,
+    lamp_style: Style,
+    prefix: String,
+    thread: &ThreadInfo,
+    activity: Activity,
+    title: &str,
+) -> Line<'static> {
+    let style = match activity {
+        Activity::Active => Style::default()
+            .fg(Color::White)
+            .add_modifier(Modifier::BOLD),
+        Activity::Idle => {
+            Style::default().fg(model_color(thread.model.as_deref().unwrap_or_default()))
+        }
+        Activity::NotLoaded | Activity::Unknown => Style::default().fg(Color::Rgb(135, 145, 160)),
+        Activity::SystemError => Style::default().fg(Color::Red),
+    };
+    Line::from(vec![
+        Span::styled(marker, Style::default().fg(Color::White)),
+        Span::raw(" "),
+        Span::styled(lamp, lamp_style),
+        Span::raw(" "),
+        Span::styled(prefix, Style::default().fg(Color::DarkGray)),
+        Span::styled(title.to_owned(), style),
+    ])
+}
+
+#[test]
+fn working_and_idle_are_distinct_from_probe_verdict() {
+    let thread: ThreadInfo = serde_json::from_str(r#"{"id":"test","model":"gpt"}"#).unwrap();
+    for (status, color) in [
+        (r#"{"type":"active","activeFlags":[]}"#, Color::White),
+        (r#"{"type":"idle"}"#, Color::Cyan),
+        (r#"{"type":"notLoaded"}"#, Color::Rgb(135, 145, 160)),
+    ] {
+        let line = session_heading(
+            " ",
+            "●",
+            Style::default().fg(Color::Red),
+            String::new(),
+            &thread,
+            serde_json::from_str(status).unwrap(),
+            "test",
+        );
+        assert_eq!(line.spans[2].style.fg, Some(Color::Red));
+        assert_eq!(line.to_string(), "  ● test");
+        assert_eq!(line.spans.last().unwrap().style.fg, Some(color));
     }
 }
 
@@ -710,27 +486,77 @@ pub(crate) fn model_logo(model: &str, frame: usize) -> &'static str {
 }
 
 pub(crate) fn thread_status(app: &App, thread: &ThreadInfo) -> (&'static str, Style, String) {
-    if app.busy
-        && app
-            .parent
-            .as_ref()
-            .is_some_and(|parent| parent.id == thread.id)
-    {
+    if let Some(job) = app.jobs.for_thread(&thread.id) {
         return (
             "●",
             Style::default()
                 .fg(Color::Yellow)
                 .add_modifier(Modifier::BOLD),
-            app.stage.label().into(),
+            activity::job_label(job, &thread.id),
+        );
+    }
+    if thread.model.is_none() && app.monitor_next_probes.contains_key(&thread.id) {
+        return (
+            "○",
+            Style::default().fg(Color::Yellow),
+            "waiting for metadata".into(),
+        );
+    }
+    if let Some(attempts) = app.config.retry_attempts.get(&thread.id) {
+        return (
+            "○",
+            Style::default().fg(Color::Yellow),
+            format!("retry {}/3 pending", attempts + 1),
+        );
+    }
+    if app.probe_errors.contains_key(&thread.id) && !app.probe_history.contains_key(&thread.id) {
+        return (
+            "●",
+            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+            "probe failed".into(),
         );
     }
     let Some(record) = app.probe_history.get(&thread.id) else {
+        if let Some(deadline) = app.monitor_next_probes.get(&thread.id) {
+            return (
+                "○",
+                Style::default().fg(Color::Cyan),
+                first_probe_label(deadline.saturating_duration_since(std::time::Instant::now())),
+            );
+        }
         return (
             "○",
             Style::default().fg(Color::DarkGray),
             "no probe [never]".into(),
         );
     };
+    probe_status(record, thread)
+}
+
+fn first_probe_label(remaining: std::time::Duration) -> String {
+    let seconds = remaining.as_secs() + u64::from(remaining.subsec_nanos() != 0);
+    if seconds == 0 {
+        "first probe queued".into()
+    } else {
+        format!("first probe in {}:{:02}", seconds / 60, seconds % 60)
+    }
+}
+
+#[test]
+fn first_probe_countdown_rounds_up_until_due() {
+    use std::time::Duration;
+    assert_eq!(
+        first_probe_label(Duration::from_secs(600)),
+        "first probe in 10:00"
+    );
+    assert_eq!(
+        first_probe_label(Duration::from_millis(1)),
+        "first probe in 0:01"
+    );
+    assert_eq!(first_probe_label(Duration::ZERO), "first probe queued");
+}
+
+fn probe_status(record: &ProbeRecord, thread: &ThreadInfo) -> (&'static str, Style, String) {
     if record.fingerprint_kind == "astra63_audio" {
         return match record.audio_verdict.as_str() {
             "heard" => (
@@ -745,7 +571,7 @@ pub(crate) fn thread_status(app: &App, thread: &ThreadInfo) -> (&'static str, St
             ),
             _ => (
                 "●",
-                Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
+                Style::default().fg(Color::Yellow),
                 format!(
                     "audio inconclusive [{}]",
                     relative_time(record.timestamp_ms)
@@ -753,33 +579,35 @@ pub(crate) fn thread_status(app: &App, thread: &ThreadInfo) -> (&'static str, St
             ),
         };
     }
-    let expected = thread
-        .model
-        .as_deref()
-        .unwrap_or_default()
-        .to_ascii_lowercase();
-    let Some(analysis) = &record.analysis else {
-        return (
-            "●",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            format!("failed [{}]", relative_time(record.timestamp_ms)),
-        );
+    let verdict = record.verdict(thread.model.as_deref());
+    let style = match verdict {
+        Verdict::Match => Style::default().fg(Color::Green),
+        Verdict::Inconclusive => Style::default().fg(Color::Yellow),
+        _ => Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
     };
-    let detected = analysis.prediction_name.clone();
-    let matches = detected.to_ascii_lowercase().contains(&expected);
-    if matches {
-        (
-            "●",
-            Style::default().fg(Color::Green),
-            format!("{} [{}]", detected, relative_time(record.timestamp_ms)),
-        )
-    } else {
-        (
-            "●",
-            Style::default().fg(Color::Red).add_modifier(Modifier::BOLD),
-            format!("{} [{}]", detected, relative_time(record.timestamp_ms)),
-        )
+    let detected = record
+        .analysis
+        .as_ref()
+        .map(|a| a.prediction_name.as_str())
+        .unwrap_or("Failed");
+    (
+        "●",
+        style,
+        format!("{} [{}]", detected, relative_time(record.timestamp_ms)),
+    )
+}
+
+fn audio_summary(output: &str) -> String {
+    if let Some(start) = output.find('{')
+        && let Ok(body) = serde_json::from_str::<serde_json::Value>(&output[start..])
+        && let Some(message) = body
+            .pointer("/error/message")
+            .or_else(|| body.get("message"))
+            .and_then(|s| s.as_str())
+    {
+        return truncate(message, 140);
     }
+    truncate(output, 140)
 }
 
 pub(crate) fn render_result_lines(
@@ -792,9 +620,25 @@ pub(crate) fn render_result_lines(
                 "No probe yet",
                 Style::default().fg(Color::DarkGray),
             )),
-            Line::from("Press p for partial or P for full fingerprinting"),
+            Line::from("Enter to select this session · p partial · P full"),
         ];
     };
+    if record.status == "failed" {
+        return vec![
+            Line::styled(
+                format!("Failed · {}", record.probe_mode),
+                Style::default()
+                    .fg(Color::LightRed)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            Line::from(format!(
+                "{} · {}",
+                record.timestamp_text,
+                relative_time(record.timestamp_ms)
+            )),
+            Line::from(truncate(&record.output, 280)),
+        ];
+    }
     let analysis = record.analysis.as_ref();
     let prediction = analysis
         .map(|item| item.prediction_name.clone())
@@ -827,8 +671,6 @@ pub(crate) fn render_result_lines(
                     format!("Astra 6.3 audio · {label}"),
                     Style::default().fg(color).add_modifier(Modifier::BOLD),
                 ),
-                Span::raw("  "),
-                Span::styled(mode.to_owned(), Style::default().fg(Color::Gray)),
             ]),
             Line::from(Span::styled(
                 format!(
@@ -843,12 +685,8 @@ pub(crate) fn render_result_lines(
                 Style::default().fg(Color::DarkGray),
             )),
             Line::from(Span::styled(
-                truncate(record.output.lines().next().unwrap_or(""), 110),
-                Style::default().fg(if label == "heard" {
-                    Color::Gray
-                } else {
-                    Color::Red
-                }),
+                audio_summary(&record.output),
+                Style::default().fg(if label == "heard" { Color::Gray } else { color }),
             )),
             Line::from(Span::styled(
                 format!("{} ms · native audio fixture", record.duration_ms),
@@ -930,4 +768,19 @@ pub(crate) fn render_result_lines(
         Style::default().fg(Color::DarkGray),
     )));
     lines
+}
+
+#[test]
+fn audio_without_numeric_analysis_has_a_visible_verdict() {
+    let thread: ThreadInfo = serde_json::from_str(r#"{"id":"source"}"#).unwrap();
+    let mut record = crate::storage::failed_probe_record("source", "partial");
+    record.fingerprint_kind = "astra63_audio".into();
+    for verdict in ["heard", "unsupported", "inconclusive"] {
+        record.audio_verdict = verdict.into();
+        assert!(
+            probe_status(&record, &thread)
+                .2
+                .starts_with(&format!("audio {verdict} ["))
+        );
+    }
 }

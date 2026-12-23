@@ -1,3 +1,4 @@
+use crate::operations::{ResumeStep, RunId};
 use clap::Parser;
 use lmfpd::Analysis;
 use serde::{Deserialize, Serialize};
@@ -21,9 +22,11 @@ pub(crate) struct Args {
     pub(crate) thread: Option<String>,
     #[arg(long, help = "Monitoring probe interval in seconds")]
     pub(crate) interval_secs: Option<u64>,
+    #[arg(long, hide = true)]
+    pub(crate) resident_worker: bool,
 }
 
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 pub(crate) struct ThreadInfo {
     pub(crate) id: String,
     #[serde(default)]
@@ -42,6 +45,8 @@ pub(crate) struct ThreadInfo {
     pub(crate) attached_to_thread_id: Option<String>,
     #[serde(default)]
     pub(crate) ephemeral: bool,
+    #[serde(skip)]
+    pub(crate) resumed_from: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +88,48 @@ pub(crate) struct ProbeRecord {
     pub(crate) fingerprint_kind: String,
     #[serde(default)]
     pub(crate) audio_verdict: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Verdict {
+    Match,
+    Mismatch,
+    Inconclusive,
+    Failed,
+}
+
+impl ProbeRecord {
+    // Rendering and the automatic handoff must agree on the evidence.
+    pub fn verdict(&self, expected: Option<&str>) -> Verdict {
+        if self.status == "failed" {
+            return Verdict::Failed;
+        }
+        if self.fingerprint_kind == "astra63_audio" {
+            return match self.audio_verdict.as_str() {
+                "heard" => Verdict::Match,
+                "unsupported" => Verdict::Mismatch,
+                _ => Verdict::Inconclusive,
+            };
+        }
+        let Some(analysis) = &self.analysis else {
+            return Verdict::Inconclusive;
+        };
+        if !matches!(
+            analysis.decision,
+            lmfpd::Decision::Partial | lmfpd::Decision::Scored
+        ) {
+            return Verdict::Inconclusive;
+        }
+        let detected = analysis.prediction_name.trim().to_ascii_lowercase();
+        let expected = expected.unwrap_or_default().trim().to_ascii_lowercase();
+        if expected.is_empty() || detected.is_empty() {
+            Verdict::Inconclusive
+        } else if detected.contains(&expected) || expected.contains(&detected) {
+            Verdict::Match
+        } else {
+            Verdict::Mismatch
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +217,14 @@ pub(crate) struct AppConfig {
     pub(crate) resident: bool,
     #[serde(default)]
     pub(crate) monitored_thread_ids: Vec<String>,
+    #[serde(default)]
+    pub(crate) auto_resumed_ms: std::collections::HashMap<String, u64>,
+    #[serde(default)]
+    pub(crate) resume_targets: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub(crate) pending_continuations: std::collections::HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "std::collections::HashMap::is_empty")]
+    pub(crate) retry_attempts: std::collections::HashMap<String, usize>,
 }
 
 impl Default for AppConfig {
@@ -182,6 +237,10 @@ impl Default for AppConfig {
             astra_audio_probe: default_astra_audio_probe(),
             resident: false,
             monitored_thread_ids: Vec::new(),
+            auto_resumed_ms: Default::default(),
+            resume_targets: Default::default(),
+            pending_continuations: Default::default(),
+            retry_attempts: Default::default(),
         }
     }
 }
@@ -202,40 +261,32 @@ fn default_astra_audio_probe() -> bool {
     true
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ProbeStage {
-    Idle,
-    Loading,
+    #[default]
     Preparing,
     Compacting,
     Forking,
     Requesting,
     Sampling,
     Verifying,
-    Completed,
-    Failed,
 }
 
 impl ProbeStage {
     pub(crate) fn label(self) -> &'static str {
         match self {
-            Self::Idle => "waiting",
-            Self::Loading => "loading",
             Self::Preparing => "preparing",
             Self::Compacting => "compacting",
             Self::Forking => "forking",
             Self::Requesting => "requesting",
             Self::Sampling => "sampling",
             Self::Verifying => "verifying",
-            Self::Completed => "completed",
-            Self::Failed => "failed",
         }
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct ProbeProgress {
-    pub(crate) parent_thread_id: String,
     pub(crate) stage: ProbeStage,
     pub(crate) current: usize,
     pub(crate) total: usize,
@@ -276,22 +327,30 @@ pub(crate) enum FocusPane {
     Sessions,
 }
 
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(tag = "type", rename_all = "camelCase")]
+pub(crate) enum Activity {
+    Active,
+    Idle,
+    NotLoaded,
+    SystemError,
+    #[default]
+    #[serde(other)]
+    Unknown,
+}
+
 #[derive(Debug)]
 pub(crate) enum UiEvent {
+    Activity(u64, Result<Vec<(String, Activity)>, String>),
     Threads(Result<Vec<ThreadInfo>, String>),
     Preview {
         thread_id: String,
-        result: Result<PreviewData, String>,
+        result: Result<Box<PreviewData>, String>,
     },
-    Progress(ProbeProgress),
-    Probe {
-        parent_thread_id: String,
-        result: Result<ProbeRecord, String>,
-    },
-    Resume {
-        parent_thread_id: String,
-        result: Result<SessionResumeResult, String>,
-    },
+    Progress(RunId, ProbeProgress),
+    Probe(RunId, Result<Box<ProbeRecord>, String>),
+    ResumeStep(RunId, ResumeStep, std::time::Instant),
+    Resume(RunId, Result<SessionResumeResult, String>),
 }
 
 #[cfg(test)]
